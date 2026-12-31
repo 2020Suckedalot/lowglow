@@ -125,17 +125,21 @@ pub async fn visit(s: &Session, user: &str) -> Res<Profile> {
     Ok(p)
 }
 
-fn wish(user: &str) -> String {
-    serde_json::json!({ "target_uris": [format!("spotify:user:{}", encode(user))] }).to_string()
+fn wish(uri: &str) -> String {
+    serde_json::json!({ "target_uris": [uri] }).to_string()
+}
+
+pub async fn follow(s: &Session, user: &str, on: bool) -> Res<()> {
+    follow_uri(s, &format!("spotify:user:{}", encode(user)), on).await
 }
 
 /// Follow someone, or stop following them.
-pub async fn follow(s: &Session, user: &str, on: bool) -> Res<()> {
+pub async fn follow_uri(s: &Session, uri: &str, on: bool) -> Res<()> {
     use reqwest::{Method, header};
     let json = header::HeaderValue::from_static("application/json");
     let h = [(header::ACCEPT, json.clone()), (header::CONTENT_TYPE, json)].into_iter().collect();
     let how = if on { Method::POST } else { Method::DELETE };
-    s.spclient().request(&how, "/socialgraph/v2/following?format=json", Some(h), Some(wish(user).as_bytes())).await?;
+    s.spclient().request(&how, "/socialgraph/v2/following?format=json", Some(h), Some(wish(uri).as_bytes())).await?;
     Ok(())
 }
 
@@ -153,7 +157,7 @@ mod tests {
         }
         assert_eq!(encode("a b/é"), "a%20b%2F%C3%A9");
         assert_eq!(account(&page("a b/é")).as_deref(), Some("a b/é"));
-        assert_eq!(wish("a b"), r#"{"target_uris":["spotify:user:a%20b"]}"#);
+        assert_eq!(wish("spotify:user:a%20b"), r#"{"target_uris":["spotify:user:a%20b"]}"#);
     }
 
     #[test]

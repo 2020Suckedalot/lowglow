@@ -92,7 +92,7 @@ pub enum Cmd {
     SoloDone(Result<(), (Solo, String)>),
     Browse(String),
     Copy(String),
-    /// Follow someone, or stop following them.
+    /// Follow a person (by account name) or an artist (by address), or stop.
     Follow(String, bool),
     /// Show the folder that holds the log.
     Folder,
@@ -786,12 +786,20 @@ impl Engine {
                 p.mine = on;
                 p.followers = p.followers.map(|n| if on { n + 1 } else { n.saturating_sub(1) });
             }
+            if let Some(a) = s.artist.as_mut().filter(|a| a.who.user == user && a.mine != on) {
+                Arc::make_mut(a).mine = on;
+            }
         }
         self.s.set(|s| mark(s, &user, on));
         let Some(session) = self.session.clone().filter(|_| !self.demo) else { return };
         let s = self.s.clone();
         tokio::spawn(async move {
-            if let Err(e) = people::follow(&session, &user, on).await {
+            let r = if user.starts_with("spotify:artist:") {
+                artists::follow(&session, &user, on).await
+            } else {
+                people::follow(&session, &user, on).await
+            };
+            if let Err(e) = r {
                 log::warn!("could not {} someone: {e}", if on { "follow" } else { "unfollow" });
                 s.set(|s| {
                     mark(s, &user, !on);
@@ -1183,7 +1191,7 @@ impl Engine {
         let Some(session) = self.session.clone().filter(|_| !self.demo) else { return };
         let s = self.s.clone();
         tokio::spawn(async move {
-            if let Err(e) = likes::save(&session, &uri, on).await {
+            if let Err(e) = likes::save(&session, likes::SONGS, &uri, on).await {
                 log::warn!("could not change Liked Songs: {e}");
                 s.set(|s| {
                     mark(s, &uri, !on);
@@ -2353,6 +2361,12 @@ mod tests {
         assert_eq!(shown(&e), (true, Some(49)));
         e.cmd(Cmd::Follow("demo0".into(), false)).await;
         assert_eq!(shown(&e), (false, Some(48)));
+        let a = "demo:artist:Lowglow Demo";
+        e.cmd(Cmd::Artist { uri: a.into(), name: String::new() }).await;
+        let mine = |e: &Engine| e.s.state.lock().unwrap().artist.as_ref().unwrap().mine;
+        assert!(!mine(&e));
+        e.cmd(Cmd::Follow(a.into(), true)).await;
+        assert!(mine(&e) && shown(&e).1 == Some(48));
     }
 
     #[test]

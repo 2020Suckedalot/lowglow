@@ -1394,10 +1394,7 @@ impl Ui {
         }
         let me = st.me.as_ref().map_or(&st.user, |m| &m.user) == &p.who.user;
         if !p.failed && !p.loading && !me {
-            let (next, hit) = self.chip(tx, top + 134.0, tr(l, if p.mine { "Unfollow" } else { "Follow" }), !p.mine);
-            if hit {
-                self.send(Cmd::Follow(p.who.user.clone(), !p.mine));
-            }
+            let next = self.follow_button(tx, top + 134.0, &p.who, p.mine);
             if self.icon_button(MORE, 18.0, next + 14.0, top + 150.0, false) {
                 self.menu = Some(((next, top + 172.0), About::Person(p.who.user.clone())));
                 self.click = false;
@@ -1456,6 +1453,15 @@ impl Ui {
         went
     }
 
+    /// Returns the x after it.
+    fn follow_button(&mut self, x: f32, y: f32, who: &Person, on: bool) -> f32 {
+        let (next, hit) = self.chip(x, y, tr(self.lang, if on { "Unfollow" } else { "Follow" }), !on);
+        if hit {
+            self.send(Cmd::Follow(who.user.clone(), !on));
+        }
+        next
+    }
+
     fn artist(&mut self, st: &State, main: Rect) {
         let (x, w, l) = (main.x, main.w, self.lang);
         let Some(a) = st.artist.clone() else { return };
@@ -1495,6 +1501,9 @@ impl Ui {
         self.g.fit(Face::Text, 14.0, tx, top + 120.0, room, white(0.62), &facts);
         if a.failed && self.chip(tx, top + 132.0, tr(l, "Try again"), true).1 {
             self.send(Cmd::Artist { uri: a.who.user.clone(), name: a.who.name.clone() });
+        }
+        if !a.failed && !a.loading {
+            self.follow_button(tx, top + 134.0, &a.who, a.mine);
         }
         if !a.top.is_empty() {
             self.play_all(st, x + w, top + 88.0, &Arc::new(a.top.clone()));

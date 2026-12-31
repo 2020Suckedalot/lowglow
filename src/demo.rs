@@ -85,6 +85,7 @@ pub fn artist(uri: &str) -> Artist {
     Artist {
         who: Person { user: uri.into(), name: name.into(), art: own.first().map_or(String::new(), song) },
         top: own.iter().map(song).chain((0..SONGS.len()).filter(|i| !own.contains(i)).map(|i| song(&i))).take(10).collect(),
+        mine: own.first().is_some_and(|i| i % 2 == 1),
         liked: own.iter().take(2).map(song).collect(),
         albums: ["First Light", "Tidework", "Foundry"].iter().enumerate().map(|(k, n)| disc(k + 1, n)).collect(),
         singles: ["Slow Copper", "Two Suns (Live)"].iter().enumerate().map(|(k, n)| disc(k + 4, n)).collect(),

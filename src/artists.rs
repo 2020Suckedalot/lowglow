@@ -1,5 +1,6 @@
 //! Artist pages: top songs, releases and similar artists.
-use crate::people::Person;
+use crate::likes;
+use crate::people::{self, Person};
 use librespot_core::{Session, SpotifyId};
 use librespot_protocol::extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery};
 use librespot_protocol::extension_kind::ExtensionKind;
@@ -28,6 +29,8 @@ pub struct Artist {
     pub albums: Vec<Release>,
     pub singles: Vec<Release>,
     pub similar: Vec<Person>,
+    /// The user follows them.
+    pub mine: bool,
     pub loading: bool,
     pub failed: bool,
 }
@@ -95,15 +98,17 @@ pub async fn visit(s: &Session, address: &str, user: &str) -> Res<Artist> {
     let similar: Vec<String> = a.related.iter().filter_map(|r| uri("artist", r.gid())).take(12).collect();
     let id = address.rsplit(':').next().unwrap_or("");
     let mine = format!("spotify:user:{user}:collection:artist:{id}");
-    let (discs, others, liked) = tokio::join!(
+    let (discs, others, liked, mine) = tokio::join!(
         batch::<pb::Album>(s, ExtensionKind::ALBUM_V4, &all),
         batch::<pb::Artist>(s, ExtensionKind::ARTIST_V4, &similar),
         crate::engine::songs(s, &mine),
+        likes::holds(s, likes::ARTISTS, address),
     );
     // Each of these is a part of the page that can be missing.
     let discs = discs.inspect_err(|e| log::warn!("releases: {e}")).unwrap_or_default();
     let others = others.inspect_err(|e| log::warn!("similar artists: {e}")).unwrap_or_default();
     let liked = liked.inspect_err(|e| log::info!("liked songs of an artist: {e}")).unwrap_or_default();
+    let mine = mine.inspect_err(|e| log::warn!("followed artists: {e}")).unwrap_or_default();
     let mut top = top(&a, &s.country());
     if top.is_empty() {
         top = crate::engine::songs(s, address).await.unwrap_or_default();
@@ -114,11 +119,28 @@ pub async fn visit(s: &Session, address: &str, user: &str) -> Res<Artist> {
         who: person(address, &a),
         top,
         liked,
+        mine,
         albums: shelf(&albums, &discs),
         singles: shelf(&singles, &discs),
         similar: similar.iter().filter_map(|u| Some(person(u, others.get(u)?))).collect(),
         ..Default::default()
     })
+}
+
+/// Follow an artist, or stop. Spotify has kept these in two places over time, so look whether it worked.
+pub async fn follow(s: &Session, uri: &str, on: bool) -> Res<()> {
+    let settled = async || {
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        likes::holds(s, likes::ARTISTS, uri).await.map(|now| now == on)
+    };
+    match likes::save(s, likes::ARTISTS, uri, on).await {
+        // Not being able to look is no reason to doubt it.
+        Ok(()) if settled().await.unwrap_or(true) => return Ok(()),
+        Ok(()) => log::info!("following an artist had no effect; trying the other way"),
+        Err(e) => log::info!("following an artist: {e}; trying the other way"),
+    }
+    people::follow_uri(s, uri, on).await?;
+    if settled().await? { Ok(()) } else { Err("it had no effect".into()) }
 }
 
 #[cfg(test)]

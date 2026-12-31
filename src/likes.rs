@@ -1,9 +1,13 @@
-//! Saving songs to the user's Liked Songs.
+//! What the user has saved with Spotify: Liked Songs and followed artists.
 use librespot_core::Session;
+use protobuf::CodedInputStream;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// Names of the lists.
+pub const SONGS: &str = "collection";
+pub const ARTISTS: &str = "artist";
 const KIND: &str = "application/vnd.collection-v2.spotify.proto";
 
 /// Stands for a song in the set of likes: thousands of addresses would cost real memory.
@@ -33,7 +37,7 @@ fn bytes(out: &mut Vec<u8>, field: u8, b: &[u8]) {
 }
 
 /// `WriteRequest` of collection2v2.proto, which librespot ships without building.
-fn body(user: &str, uri: &str, on: bool, now: u64) -> Vec<u8> {
+fn body(user: &str, set: &str, uri: &str, on: bool, now: u64) -> Vec<u8> {
     let mut item = vec![];
     bytes(&mut item, 1, uri.as_bytes());
     if on {
@@ -44,27 +48,84 @@ fn body(user: &str, uri: &str, on: bool, now: u64) -> Vec<u8> {
     }
     let mut out = vec![];
     bytes(&mut out, 1, user.as_bytes());
-    bytes(&mut out, 2, b"collection");
+    bytes(&mut out, 2, set.as_bytes());
     bytes(&mut out, 3, &item);
     bytes(&mut out, 4, format!("{:016x}", key(&format!("{uri}{on}{now}"))).as_bytes());
     out
 }
 
-pub async fn save(s: &Session, uri: &str, on: bool) -> Res<()> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+async fn ask(s: &Session, what: &str, body: &[u8]) -> Res<Vec<u8>> {
     let mut h = HeaderMap::new();
     h.insert(CONTENT_TYPE, HeaderValue::from_static(KIND));
     h.insert(ACCEPT, HeaderValue::from_static(KIND));
-    let b = body(&s.username(), uri, on, now);
-    s.spclient().request(&reqwest::Method::POST, "/collection/v2/write", Some(h), Some(&b)).await?;
-    Ok(())
+    Ok(s.spclient().request(&reqwest::Method::POST, &format!("/collection/v2/{what}"), Some(h), Some(body)).await?.to_vec())
+}
+
+/// `PageResponse`: the addresses in it, and what to ask for the next page with.
+fn page(b: &[u8]) -> protobuf::Result<(Vec<String>, String)> {
+    let mut s = CodedInputStream::from_bytes(b);
+    let (mut uris, mut next) = (vec![], String::new());
+    while let Some(tag) = s.read_raw_tag_or_eof()? {
+        match tag {
+            10 => {
+                let item = s.read_bytes()?;
+                let mut i = CodedInputStream::from_bytes(&item);
+                let (mut uri, mut gone) = (String::new(), false);
+                while let Some(tag) = i.read_raw_tag_or_eof()? {
+                    match tag {
+                        10 => uri = i.read_string()?,
+                        24 => gone = i.read_bool()?,
+                        t => skip(&mut i, t)?,
+                    }
+                }
+                if !gone {
+                    uris.push(uri);
+                }
+            }
+            18 => next = s.read_string()?,
+            t => skip(&mut s, t)?,
+        }
+    }
+    Ok((uris, next))
+}
+
+fn skip(s: &mut CodedInputStream, tag: u32) -> protobuf::Result<()> {
+    protobuf::rt::skip_field_for_tag(tag, s)
+}
+
+/// Whether a list holds this address.
+pub async fn holds(s: &Session, set: &str, uri: &str) -> Res<bool> {
+    let mut token = String::new();
+    for _ in 0..20 {
+        let mut b = vec![];
+        bytes(&mut b, 1, s.username().as_bytes());
+        bytes(&mut b, 2, set.as_bytes());
+        if !token.is_empty() {
+            bytes(&mut b, 3, token.as_bytes());
+        }
+        b.push(4 << 3);
+        varint(&mut b, 1000);
+        let (uris, next) = page(&ask(s, "paging", &b).await?)?;
+        if uris.iter().any(|u| u == uri) {
+            return Ok(true);
+        }
+        if next.is_empty() {
+            break;
+        }
+        token = next;
+    }
+    Ok(false)
+}
+
+pub async fn save(s: &Session, set: &str, uri: &str, on: bool) -> Res<()> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    ask(s, "write", &body(&s.username(), set, uri, on, now)).await.map(drop)
 }
 
 #[cfg(test)]
 #[test]
 fn write_requests_are_well_formed() {
-    use protobuf::CodedInputStream;
-    let b = body("me", "spotify:track:x", true, 1_800_000_000);
+    let b = body("me", SONGS, "spotify:track:x", true, 1_800_000_000);
     let mut s = CodedInputStream::from_bytes(&b);
     let mut got = vec![];
     while let Some(tag) = s.read_raw_tag_or_eof().unwrap() {
@@ -75,5 +136,25 @@ fn write_requests_are_well_formed() {
     let mut i = CodedInputStream::from_bytes(&got[2].1);
     assert_eq!((i.read_raw_tag_or_eof().unwrap(), i.read_string().unwrap()), (Some(10), "spotify:track:x".into()));
     assert_eq!((i.read_raw_tag_or_eof().unwrap(), i.read_int32().unwrap()), (Some(16), 1_800_000_000));
-    assert!(body("me", "u", false, 1).windows(2).any(|w| w == [24, 1]));
+    assert!(body("me", SONGS, "u", false, 1).windows(2).any(|w| w == [24, 1]));
+}
+
+#[cfg(test)]
+#[test]
+fn pages_are_read() {
+    let item = |uri: &str, gone: bool| {
+        let mut i = vec![];
+        bytes(&mut i, 1, uri.as_bytes());
+        i.extend([16, 5, 24, gone as u8]);
+        bytes(&mut i, 4, b"from");
+        i
+    };
+    let mut b = vec![];
+    bytes(&mut b, 1, &item("a", false));
+    bytes(&mut b, 1, &item("b", true));
+    bytes(&mut b, 2, b"more");
+    bytes(&mut b, 3, b"sync");
+    assert_eq!(page(&b).unwrap(), (vec!["a".into()], "more".into()));
+    assert_eq!(page(&[]).unwrap(), (vec![], String::new()));
+    assert!(page(b"\x0a\xff").is_err());
 }
