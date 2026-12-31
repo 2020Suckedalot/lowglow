@@ -1,18 +1,16 @@
 #!/bin/sh
-# Publish the Windows build as the version in Cargo.toml. Running copies then offer it.
+# Put the Windows build in download/ as the version in Cargo.toml. Once pushed, running copies offer it.
 set -eu
 cd "$(dirname "$0")"
 v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 exe=target/win/x86_64-pc-windows-gnu/release/lowglow.exe
 grep -aq "Lowglow $v" "$exe" || { echo "$exe is not version $v: build it first" >&2; exit 1; }
-out=dist/v$v
-rm -rf "$out"
-mkdir -p "$out/zip/licenses"
-cp "$exe" "$out/Lowglow.exe"
-echo "$v $(sha256sum "$exe" | cut -d' ' -f1) $(stat -c %s "$exe")" > "$out/latest.txt"
-cp "$exe" "$out/zip/Lowglow.exe"
-cp README.md "$out/zip/"
-for f in Inter Lucide Twemoji; do cp "assets/$f-LICENSE.txt" "$out/zip/licenses/$f.txt"; done
-(cd "$out/zip" && zip -qr ../Lowglow-windows.zip .)
-gh release create "v$v" --repo 2020Suckedalot/lowglow --target main --title "Lowglow $v" --notes "${1:-}" \
-    "$out/Lowglow.exe" "$out/Lowglow-windows.zip" "$out/latest.txt"
+mkdir -p download
+# The previous version stays for copies that still see the old latest.txt, which GitHub caches briefly.
+old=$(cut -d' ' -f1 download/latest.txt 2>/dev/null || true)
+for f in download/Lowglow-*.exe; do
+    case $f in "download/Lowglow-$old.exe" | "download/Lowglow-$v.exe") ;; *) rm -f "$f" ;; esac
+done
+cp "$exe" "download/Lowglow-$v.exe"
+echo "$v $(sha256sum "$exe" | cut -d' ' -f1) $(stat -c %s "$exe")" > download/latest.txt
+sed -i "s/Lowglow-[0-9.]*\.exe/Lowglow-$v.exe/g" README.md

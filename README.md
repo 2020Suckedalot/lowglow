@@ -25,7 +25,7 @@ Needs Spotify Premium (except for local files) and a GPU with OpenGL 3.3.
 
 ## Get it (Windows)
 
-Download [Lowglow.exe](https://github.com/2020Suckedalot/lowglow/releases/latest/download/Lowglow.exe)
+Download [Lowglow-0.4.0.exe](https://github.com/2020Suckedalot/lowglow/raw/main/download/Lowglow-0.4.0.exe)
 and run it. **Settings > Add to desktop** gives it a fixed place and an icon. When a newer version is
 out, an **Update now** button appears; one click fetches it from this page, checks it and restarts.
 
@@ -56,8 +56,9 @@ macOS: put the project on GitHub and run the "Build" workflow, or run the first 
 
 ## Release
 
-Raise `version` in `Cargo.toml`, build for Windows, commit and push, then run `./release.sh`. It publishes the build
-with `latest.txt` (version, SHA-256, size), which running copies look at when they start and every six hours.
+Raise `version` in `Cargo.toml`, build for Windows and run `./release.sh`. It puts the build in
+`download/` with `latest.txt` (version, SHA-256, size), which running copies look at when they start
+and every six hours. Commit and push to publish it.
 
 ## Discord status
 

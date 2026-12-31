@@ -1,9 +1,9 @@
-//! Keeps Lowglow current: looks for a newer release on GitHub and swaps the program file when the
+//! Keeps Lowglow current: looks for a newer version on GitHub and swaps the program file when the
 //! user asks. Also puts the program in one fixed place with shortcuts to it.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const RELEASES: &str = "https://github.com/2020Suckedalot/lowglow/releases";
+const FROM: &str = "https://raw.githubusercontent.com/2020Suckedalot/lowglow/main/download";
 const MAX: u64 = 200 << 20;
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -27,7 +27,7 @@ fn numbers(v: &str) -> Option<[u32; 3]> {
     p.next().is_none().then_some(v)
 }
 
-/// `latest.txt` holds one line: version, SHA-256 and size of Lowglow.exe.
+/// `latest.txt` holds one line: version, SHA-256 and size of the program.
 fn newer(text: &str, mine: &str) -> Option<Release> {
     let mut w = text.split_whitespace();
     let (version, sha256, size) = (w.next()?, w.next()?, w.next()?.parse().ok()?);
@@ -44,7 +44,7 @@ pub async fn check() -> Option<Release> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return None;
     }
-    let get = async { client()?.get(format!("{RELEASES}/latest/download/latest.txt")).send().await?.error_for_status()?.text().await };
+    let get = async { client()?.get(format!("{FROM}/latest.txt")).send().await?.error_for_status()?.text().await };
     match get.await {
         Ok(t) => newer(&t, env!("CARGO_PKG_VERSION")),
         Err(e) => {
@@ -57,7 +57,7 @@ pub async fn check() -> Option<Release> {
 /// Download a release and put it in the place of the running program. Returns what to start.
 pub async fn fetch(r: &Release, say: impl Fn(u8)) -> Result<PathBuf, String> {
     let get = async {
-        let mut a = client()?.get(format!("{RELEASES}/download/v{}/Lowglow.exe", r.version)).send().await?.error_for_status()?;
+        let mut a = client()?.get(format!("{FROM}/Lowglow-{}.exe", r.version)).send().await?.error_for_status()?;
         let (mut buf, mut shown) = (Vec::with_capacity(r.size as usize), 0);
         while let Some(c) = a.chunk().await? {
             buf.extend_from_slice(&c);
