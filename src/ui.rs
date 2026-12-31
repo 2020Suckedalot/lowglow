@@ -146,6 +146,8 @@ pub struct Ui {
     /// The queue is open.
     queue: bool,
     queue_scroll: f32,
+    /// It shows what was played last.
+    queue_last: bool,
     /// The right button was pressed since the last frame.
     pub right: bool,
     /// Where a song's menu was opened, and for which song.
@@ -231,7 +233,7 @@ impl Ui {
             grab: false,
             pane: Pane::Home,
             trail: vec![], resume: None,
-            more: [false; 2], queue: false, queue_scroll: 0.0,
+            more: [false; 2], queue: false, queue_scroll: 0.0, queue_last: false,
             right: false, menu: None, over: None,
             typing_id: false,
             within: None,
@@ -1031,47 +1033,45 @@ impl Ui {
         }
     }
 
-    /// The queue: what is coming up, then what was played last.
+    /// The queue: what is coming up, or what was played last.
     fn up_next(&mut self, st: &State, r: Rect) {
         const SLOT: f32 = 52.0;
-        const TITLE: f32 = 44.0;
         let l = self.lang;
         if self.icon_button(CLOSE, 16.0, r.x + r.w - 26.0, r.y + 28.0, false) {
             self.queue = false;
         }
         self.g.text(Face::Bold, 19.0, r.x + 18.0, r.y + 34.0, white(1.0), tr(l, "Queue"));
-        let area = rect(r.x, r.y + 48.0, r.w, r.h - 56.0);
-        let recent = st.home.recent.iter().filter(|u| st.now.as_ref().is_none_or(|n| n.0 != **u)).collect::<Vec<_>>();
-        let first = if st.next.is_empty() { 58.0 } else { st.next.len() as f32 * SLOT };
-        let last = if recent.is_empty() { 0.0 } else { TITLE + 8.0 + recent.len() as f32 * SLOT };
+        let mut x = r.x + 14.0;
+        for (last, name) in [(false, "Up next"), (true, "Recently played")] {
+            let (after, hit) = self.chip(x, r.y + 50.0, tr(l, name), self.queue_last == last);
+            x = after;
+            if hit && self.queue_last != last {
+                (self.queue_last, self.queue_scroll) = (last, 0.0);
+            }
+        }
+        let last = self.queue_last;
+        let list: Vec<&String> = if last {
+            st.home.recent.iter().filter(|u| st.now.as_ref().is_none_or(|n| n.0 != **u)).collect()
+        } else {
+            st.next.iter().collect()
+        };
+        let area = rect(r.x, r.y + 92.0, r.w, r.h - 100.0);
+        if list.is_empty() {
+            let t = if last { "Songs you play show up here." } else { "Nothing is waiting. Right-click a song to add it." };
+            self.para(13.0, r.x + 18.0, area.y + 18.0, r.w - 36.0, white(0.55), tr(l, t));
+            return;
+        }
         if area.has(self.mouse) && !self.modal {
             self.queue_scroll -= self.wheel;
         }
-        self.queue_scroll = self.queue_scroll.clamp(0.0, (TITLE + first + last - area.h).max(0.0));
+        self.queue_scroll = self.queue_scroll.clamp(0.0, (list.len() as f32 * SLOT - area.h).max(0.0));
         self.g.clip(Some(area));
         let keep = self.within.replace(area);
-        let mut y = area.y - self.queue_scroll;
         let mut need = vec![];
-        self.g.text(Face::Bold, 14.0, r.x + 18.0, y + 26.0, white(0.72), tr(l, "Up next"));
-        y += TITLE - 6.0;
-        if st.next.is_empty() {
-            self.para(13.0, r.x + 18.0, y + 14.0, r.w - 36.0, white(0.55), tr(l, "Nothing is waiting. Right-click a song to add it."));
-        }
-        for (i, uri) in st.next.iter().enumerate() {
-            let b = rect(r.x + 8.0, y + i as f32 * SLOT, r.w - 16.0, SLOT - 2.0);
-            if self.queue_row(st, uri, b, area, false, &mut need) {
-                self.send(Cmd::Jump(i, uri.clone()));
-            }
-        }
-        y += first + 14.0;
-        if !recent.is_empty() {
-            self.g.text(Face::Bold, 14.0, r.x + 18.0, y + 26.0, white(0.72), tr(l, "Recently played"));
-            y += TITLE - 6.0;
-        }
-        for (i, uri) in recent.into_iter().enumerate() {
-            let b = rect(r.x + 8.0, y + i as f32 * SLOT, r.w - 16.0, SLOT - 2.0);
-            if self.queue_row(st, uri, b, area, true, &mut need) {
-                self.send(Cmd::PlayNow(uri.clone()));
+        for (i, uri) in list.into_iter().enumerate() {
+            let b = rect(r.x + 8.0, area.y + i as f32 * SLOT - self.queue_scroll, r.w - 16.0, SLOT - 2.0);
+            if self.queue_row(st, uri, b, area, last, &mut need) {
+                self.send(if last { Cmd::PlayNow(uri.clone()) } else { Cmd::Jump(i, uri.clone()) });
             }
         }
         if !need.is_empty() {

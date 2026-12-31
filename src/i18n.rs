@@ -14,7 +14,7 @@ pub fn tr(lang: usize, en: &'static str) -> &'static str {
 }
 
 #[rustfmt::skip]
-const TABLE: [[&str; 6]; 143] = [
+const TABLE: [[&str; 6]; 144] = [
     ["Search", "Buscar", "Rechercher", "Suchen", "Buscar", "Поиск"],
     ["Liked Songs", "Canciones que te gustan", "Titres likés", "Lieblingssongs", "Músicas curtidas", "Любимые треки"],
     ["Local files", "Archivos locales", "Fichiers locaux", "Lokale Dateien", "Arquivos locais", "Локальные файлы"],
@@ -158,6 +158,7 @@ const TABLE: [[&str; 6]; 143] = [
     ["liked song", "canción que te gusta", "titre liké", "Lieblingssong", "música curtida", "любимый трек"],
     ["liked songs", "canciones que te gustan", "titres likés", "Lieblingssongs", "músicas curtidas", "любимых треков"],
     ["Spotify did not show this artist.", "Spotify no mostró a este artista.", "Spotify n’a pas montré cet artiste.", "Spotify hat diesen Künstler nicht angezeigt.", "O Spotify não mostrou este artista.", "Spotify не показал этого исполнителя."],
+    ["Songs you play show up here.", "Aquí aparecen las canciones que escuchas.", "Les titres écoutés apparaissent ici.", "Hier erscheinen Songs, die du abspielst.", "As músicas que você toca aparecem aqui.", "Здесь появятся прослушанные треки."],
 ];
 
 #[cfg(test)]

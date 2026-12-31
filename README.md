@@ -28,7 +28,7 @@ Needs Spotify Premium (except for local files) and a GPU with OpenGL 3.3.
 
 ## Get it (Windows)
 
-Download [Lowglow-0.5.0.exe](https://github.com/2020Suckedalot/lowglow/raw/main/download/Lowglow-0.5.0.exe)
+Download [Lowglow-0.5.1.exe](https://github.com/2020Suckedalot/lowglow/raw/main/download/Lowglow-0.5.1.exe)
 and run it. **Settings > Add to desktop** gives it a fixed place and an icon. When a newer version is
 out, an **Update now** button appears; one click fetches it from this page, checks it and restarts.
 
