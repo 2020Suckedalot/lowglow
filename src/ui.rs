@@ -134,6 +134,15 @@ enum Drag {
     Eq(usize),
     Width,
     Room,
+    /// A scroll bar, and how far down its handle it was taken.
+    Scroll(Bar, f32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bar {
+    Page,
+    Playlists,
+    Queue,
 }
 
 pub struct Ui {
@@ -182,6 +191,10 @@ pub struct Ui {
     scroll: f32,
     scroll_to: f32,
     side_scroll: f32,
+    /// How far the page can scroll.
+    reach: f32,
+    /// When a scroll bar last made the rows fly past.
+    rush: Option<Instant>,
     listed: String,
     /// Pictures asked for, and when.
     asked: HashMap<String, Instant>,
@@ -260,7 +273,7 @@ impl Ui {
             drag: Drag::None,
             query: None,
             modal: false,
-            scroll: 0.0, scroll_to: 0.0, side_scroll: 0.0,
+            scroll: 0.0, scroll_to: 0.0, side_scroll: 0.0, reach: 0.0, rush: None,
             listed: String::new(),
             asked: HashMap::new(),
             muted: 0.7,
@@ -614,7 +627,7 @@ impl Ui {
     /// Ask for the pictures this frame lacked, but not for ones flying past.
     fn fetch(&mut self) {
         let want = std::mem::take(&mut self.g.missing);
-        if want.is_empty() || (self.scroll_to - self.scroll).abs() > 500.0 {
+        if want.is_empty() || (self.scroll_to - self.scroll).abs() > 500.0 || self.rushing() {
             return;
         }
         self.asked.retain(|_, t| t.elapsed().as_secs() < 20);
@@ -628,6 +641,17 @@ impl Ui {
         if !new.is_empty() {
             self.send(Cmd::Thumbs(new));
         }
+    }
+
+    /// Ask for the details of rows on screen, but not of ones flying past.
+    fn need(&self, uris: Vec<String>) {
+        if !self.rushing() {
+            self.send(Cmd::Need(uris));
+        }
+    }
+
+    fn rushing(&self) -> bool {
+        self.rush.is_some_and(|t| t.elapsed().as_millis() < 150)
     }
 
     fn paste_key(&mut self) {
@@ -827,7 +851,11 @@ impl Ui {
         if area.has(self.mouse) && !self.modal {
             self.side_scroll -= self.wheel;
         }
-        self.side_scroll = self.side_scroll.clamp(0.0, (st.playlists.len() as f32 * SLOT - area.h).max(0.0));
+        let reach = (st.playlists.len() as f32 * SLOT - area.h).max(0.0);
+        self.side_scroll = self.side_scroll.clamp(0.0, reach);
+        if let Some(to) = self.scroll_bar(Bar::Playlists, rect(SIDE + 5.0, area.y, 6.0, area.h), self.side_scroll, reach) {
+            self.side_scroll = to;
+        }
         self.g.clip(Some(area));
         const SLOT: f32 = 46.0;
         for (i, (uri, name)) in st.playlists.iter().enumerate() {
@@ -861,6 +889,7 @@ impl Ui {
         }
         self.g.clip(Some(main));
         self.within = Some(main);
+        self.reach = 0.0;
         match self.pane {
             Pane::Home => self.home(st, main),
             Pane::Setup => self.setup(st, main),
@@ -872,6 +901,10 @@ impl Ui {
         }
         (self.within, self.over) = (None, None);
         self.g.clip(None);
+        let bar = rect(main.x + main.w + 4.0, 14.0, 7.0, main.h - 18.0);
+        if let Some(to) = self.scroll_bar(Bar::Page, bar, self.scroll, self.reach) {
+            (self.scroll, self.scroll_to) = (to, to);
+        }
         if let Some(r) = next {
             self.glass(r, 22.0, if mw > 820.0 { 0.42 } else { 0.94 });
             self.up_next(st, r);
@@ -883,6 +916,7 @@ impl Ui {
     fn list(&mut self, st: &State, main: Rect) {
         let (x, mw) = (main.x, main.w);
         let max = (HEAD + st.list.len() as f32 * ROW + 20.0 - main.h).max(0.0);
+        self.reach = max;
         if main.has(self.mouse) && !self.modal && !self.covered() {
             self.scroll_to -= self.wheel;
         }
@@ -930,7 +964,7 @@ impl Ui {
             }
         }
         if !need.is_empty() {
-            self.send(Cmd::Need(need));
+            self.need(need);
         }
     }
 
@@ -1098,18 +1132,22 @@ impl Ui {
         if area.has(self.mouse) && !self.modal {
             self.queue_scroll -= self.wheel;
         }
-        self.queue_scroll = self.queue_scroll.clamp(0.0, (list.len() as f32 * SLOT - area.h).max(0.0));
+        let reach = (list.len() as f32 * SLOT - area.h).max(0.0);
+        self.queue_scroll = self.queue_scroll.clamp(0.0, reach);
+        if let Some(to) = self.scroll_bar(Bar::Queue, rect(r.x + r.w - 9.0, area.y, 6.0, area.h), self.queue_scroll, reach) {
+            self.queue_scroll = to;
+        }
         self.g.clip(Some(area));
         let keep = self.within.replace(area);
         let mut need = vec![];
         for (i, uri) in list.into_iter().enumerate() {
-            let b = rect(r.x + 8.0, area.y + i as f32 * SLOT - self.queue_scroll, r.w - 16.0, SLOT - 2.0);
+            let b = rect(r.x + 8.0, area.y + i as f32 * SLOT - self.queue_scroll, r.w - 22.0, SLOT - 2.0);
             if self.queue_row(st, uri, b, area, last, &mut need) {
                 self.send(if last { Cmd::PlayNow(uri.clone()) } else { Cmd::Jump(i, uri.clone()) });
             }
         }
         if !need.is_empty() {
-            self.send(Cmd::Need(need));
+            self.need(need);
         }
         self.within = keep;
         self.g.clip(None);
@@ -1314,7 +1352,7 @@ impl Ui {
             y += ch + 6.0;
         }
         if !need.is_empty() {
-            self.send(Cmd::Need(need));
+            self.need(need);
         }
 
         if st.playlists.is_empty() {
@@ -1534,7 +1572,7 @@ impl Ui {
             y += 4.0;
         }
         if !need.is_empty() {
-            self.send(Cmd::Need(need));
+            self.need(need);
         }
         for (title, list) in [("Albums", &a.albums), ("Singles and EPs", &a.singles)] {
             if list.is_empty() {
@@ -1717,6 +1755,40 @@ impl Ui {
             self.g.fill(rect(knob - 7.0, r.y + r.h / 2.0 - 7.0, 14.0, 14.0), 7.0, white(1.0));
         }
         (hot && self.click).then(|| ((self.mouse.0 - r.x) / r.w).clamp(0.0, 1.0))
+    }
+
+    /// A handle to scroll with, along `r`, for something that is at `at` and can move by `reach`.
+    /// Returns where it was dragged to.
+    fn scroll_bar(&mut self, which: Bar, r: Rect, at: f32, reach: f32) -> Option<f32> {
+        if reach <= 1.0 {
+            return None;
+        }
+        let tall = (r.h * r.h / (r.h + reach)).max(44.0).min(r.h);
+        let room = (r.h - tall).max(1.0);
+        let mut top = r.y + room * (at / reach).clamp(0.0, 1.0);
+        let hot = self.hot(rect(r.x - 4.0, r.y, r.w + 8.0, r.h));
+        if hot && self.click {
+            let on = (top..top + tall).contains(&self.mouse.1);
+            // Beside the handle, it comes to the pointer.
+            self.drag = Drag::Scroll(which, if on { self.mouse.1 - top } else { tall / 2.0 });
+            self.click = false;
+        }
+        let mut to = None;
+        if let Drag::Scroll(w, grip) = self.drag
+            && w == which
+        {
+            self.pointer = true;
+            let f = ((self.mouse.1 - grip - r.y) / room).clamp(0.0, 1.0);
+            top = r.y + room * f;
+            if (f * reach - at).abs() > 150.0 {
+                self.rush = Some(Instant::now());
+            }
+            to = Some(f * reach);
+        }
+        let a = if to.is_some() { 0.75 } else if hot { 0.55 } else { 0.28 };
+        self.g.fill(r, r.w / 2.0, white(if hot || to.is_some() { 0.10 } else { 0.05 }));
+        self.g.fill(rect(r.x, top, r.w, tall), r.w / 2.0, white(a));
+        to
     }
 
     fn seek_bar(&mut self, st: &State, x: f32, y: f32, w: f32) {
@@ -2399,7 +2471,8 @@ impl Ui {
         if main.has(self.mouse) && !self.modal && !self.covered() {
             self.scroll_to -= self.wheel;
         }
-        self.scroll_to = self.scroll_to.clamp(0.0, (tall + 20.0 - main.h).max(0.0));
+        self.reach = (tall + 20.0 - main.h).max(0.0);
+        self.scroll_to = self.scroll_to.clamp(0.0, self.reach);
         main.y - self.scroll
     }
 

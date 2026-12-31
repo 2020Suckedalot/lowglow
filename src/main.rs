@@ -194,6 +194,8 @@ impl ApplicationHandler<()> for App {
                 ui.touched = Instant::now();
             }
             WindowEvent::DroppedFile(p) => self.dropped.push(p),
+            // Something being dragged stays where it is.
+            WindowEvent::CursorLeft { .. } if ui.down => {}
             WindowEvent::CursorLeft { .. } => ui.mouse = (-1.0, -1.0),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 ui.down = state == ElementState::Pressed;
