@@ -4,6 +4,9 @@ A small native Spotify player: glass panels over an aurora tinted by the album c
 light up word by word, beat-matched crossfades, and fourteen full-screen scenes. No embedded browser.
 
 A home page brings together recent songs, picks from your likes, mixes and playlists.
+Profiles show someone's public playlists; artist pages show top songs, releases and the songs you like.
+Right-click a song to play it next, queue it, save it or go to its artist. The queue also shows what
+was played last. On Windows, media keys and the system's media popup work.
 
 Also: ten-band equalizer with effects, mini player, sleep timer, local files (MP3, FLAC, OGG, WAV,
 M4A), Discord status, a yearly recap and six languages.
@@ -25,7 +28,7 @@ Needs Spotify Premium (except for local files) and a GPU with OpenGL 3.3.
 
 ## Get it (Windows)
 
-Download [Lowglow-0.4.0.exe](https://github.com/2020Suckedalot/lowglow/raw/main/download/Lowglow-0.4.0.exe)
+Download [Lowglow-0.5.0.exe](https://github.com/2020Suckedalot/lowglow/raw/main/download/Lowglow-0.5.0.exe)
 and run it. **Settings > Add to desktop** gives it a fixed place and an icon. When a newer version is
 out, an **Update now** button appears; one click fetches it from this page, checks it and restarts.
 

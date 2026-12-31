@@ -1,6 +1,6 @@
 [package]
 name = "lowglow"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
@@ -42,7 +42,7 @@ strip = true
 
 [target."cfg(windows)".dependencies]
 wasapi = "0.29.0"
-windows = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Storage_FileSystem"] }
+windows = { version = "0.61", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Storage_FileSystem"] }
 
 [build-dependencies]
 winresource = "0.1"

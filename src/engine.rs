@@ -17,7 +17,10 @@ use librespot_playback::{
 };
 use librespot_protocol::playlist4_external::SelectedListContent;
 use protobuf::Message;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use crate::artists::{self, Artist};
+use crate::likes;
+use crate::people::{self, Person, Profile};
 use crate::soloist::{self, Ev, Solo};
 use crate::{covers, logfile};
 use serde_json::json;
@@ -37,6 +40,21 @@ pub enum Cmd {
     SignedIn(Result<String, String>),
     Open { uri: String, title: String },
     Search(String),
+    /// Look someone up by account name.
+    Profile(String),
+    Artist { uri: String, name: String },
+    /// Save a song to Liked Songs, or take it out.
+    Like(String, bool),
+    /// Put a song right after the current one.
+    PlayNext(String),
+    /// Put a song behind the others that were added.
+    Enqueue(String),
+    /// Play a song at once, then go on with what was coming up.
+    PlayNow(String),
+    /// Go to the n-th song coming up, if it is still this one.
+    Jump(usize, String),
+    /// Play a list from its start, or from anywhere in it while shuffling.
+    PlayAll(Arc<Vec<String>>),
     /// Metadata wanted for rows that are on screen.
     Need(Vec<String>),
     Play(usize),
@@ -118,6 +136,8 @@ pub enum Repeat {
 pub struct Meta {
     pub name: String,
     pub artist: String,
+    /// Name and address of each artist; empty for local files.
+    pub artists: Vec<(String, String)>,
     pub album: String,
     pub ms: u32,
     pub cover: String,
@@ -161,6 +181,16 @@ pub struct State {
     pub title: String,
     pub list: Arc<Vec<String>>,
     pub loading: bool,
+    /// Who made the open list; the name fills in once known.
+    pub owner: Option<Person>,
+    /// The user themselves.
+    pub me: Option<Person>,
+    pub profile: Option<Arc<Profile>>,
+    pub artist: Option<Arc<Artist>>,
+    /// Liked songs, by `likes::key`; None until they are known.
+    pub likes: Option<HashSet<u64>>,
+    /// The songs coming up.
+    pub next: Arc<Vec<String>>,
     pub meta: HashMap<String, Arc<Meta>>,
     pub now: Option<(String, Arc<Meta>)>,
     pub playing: bool,
@@ -219,6 +249,12 @@ fn shared(set: &Settings, demo: bool, wake: Box<dyn Fn() + Send + Sync>) -> Arc<
             title: String::new(),
             list: Arc::default(),
             loading: false,
+            owner: None,
+            me: None,
+            profile: None,
+            artist: None,
+            likes: None,
+            next: Arc::default(),
             meta: HashMap::new(),
             now: None,
             playing: false,
@@ -453,6 +489,8 @@ struct Engine {
     s: Arc<Shared>,
     demo: bool,
     cache: Option<Cache>,
+    /// People looked up so far, by account name.
+    people: Arc<Mutex<HashMap<String, Person>>>,
     sound: Option<Sound>,
     /// Since when there has been nothing to hear although a song is playing.
     dry: Option<std::time::Instant>,
@@ -468,6 +506,12 @@ struct Engine {
     fetches: Arc<Semaphore>,
     queue: Arc<Vec<String>>,
     order: Vec<usize>,
+    /// Counts changes to the play order.
+    changes: u64,
+    /// Place in `order` of the last song that was added by hand; stale once it is passed.
+    added: usize,
+    /// What `State::next` was last made from.
+    shown: (Option<usize>, u64, bool),
     /// Position in `order` the decoder is on; playback may still be on the one before.
     dec: usize,
     heard: Option<usize>,
@@ -507,6 +551,7 @@ impl Engine {
             demo,
             cache: Cache::new(Some(crate::store::dir()), None, None, None).ok(),
             sound: None,
+            people: Arc::default(),
             dry: None,
             stalls: 0,
             done: false,
@@ -517,6 +562,9 @@ impl Engine {
             fetches: Arc::new(Semaphore::new(6)),
             queue: Arc::default(),
             order: vec![],
+            changes: 0,
+            added: 0,
+            shown: (None, 0, false),
             dec: 0,
             heard: None,
             failures: 0,
@@ -631,6 +679,15 @@ impl Engine {
                 Err(e) => s.notice(format!("Could not load playlists: {e}")),
             }
         });
+        let (s, ses, name) = (self.s.clone(), self.session.clone(), user.clone());
+        tokio::spawn(async move {
+            // Without an answer the account name will do.
+            let me = match &ses {
+                Some(ses) => people::meet(ses, &name).await.ok(),
+                None => None,
+            };
+            s.set(|s| s.me = Some(me.unwrap_or(Person { name: name.clone(), user: name, art: String::new() })));
+        });
         self.home(user);
         if self.saved.solo && self.solo.is_none() {
             self.start_solo();
@@ -643,6 +700,9 @@ impl Engine {
             if !self.demo && self.s.state.lock().unwrap().status == Status::SignedOut {
                 self.sign_in();
             }
+            if self.demo {
+                self.s.set(|s| demo::open(s, uri, title));
+            }
             return;
         };
         let seq = self.open_seq.fetch_add(1, SeqCst) + 1;
@@ -652,10 +712,13 @@ impl Engine {
             s.uri = uri.clone();
             s.list = Arc::default();
             s.loading = true;
+            s.owner = None;
         });
         let s = self.s.clone();
+        let people = self.people.clone();
         tokio::spawn(async move {
-            let r = tracks(&session, &uri).await;
+            let mut owner = String::new();
+            let r = tracks(&session, &uri, &mut owner).await;
             if cur.load(SeqCst) != seq {
                 return; // something else was opened meanwhile
             }
@@ -664,6 +727,71 @@ impl Engine {
                 match r {
                     Ok(l) => st.list = Arc::new(l),
                     Err(e) => st.notice = format!("Could not open this list: {e}"),
+                }
+            });
+            if owner.is_empty() {
+                return;
+            }
+            let known = people.lock().unwrap().get(&owner).cloned();
+            let who = match known {
+                Some(p) => p,
+                None => match people::meet(&session, &owner).await {
+                    Ok(p) => {
+                        people.lock().unwrap().insert(owner, p.clone());
+                        p
+                    }
+                    Err(e) => {
+                        log::info!("no profile for a list's owner: {e}");
+                        Person { name: owner.clone(), user: owner, art: String::new() }
+                    }
+                },
+            };
+            if cur.load(SeqCst) == seq {
+                s.set(|s| s.owner = Some(who));
+            }
+        });
+    }
+
+    fn profile(&mut self, user: String) {
+        let blank = Profile { who: Person { name: String::new(), user: user.clone(), art: String::new() }, loading: true, ..Default::default() };
+        if self.demo {
+            return self.s.set(|s| s.profile = Some(Arc::new(demo::profile(&user))));
+        }
+        let Some(session) = self.session.clone() else { return };
+        self.s.set(|s| s.profile = Some(Arc::new(blank.clone())));
+        let s = self.s.clone();
+        tokio::spawn(async move {
+            let p = people::visit(&session, &user).await.unwrap_or_else(|e| {
+                log::warn!("could not load a profile: {e}");
+                Profile { loading: false, failed: true, ..blank }
+            });
+            s.set(|s| {
+                // Someone else may have been opened meanwhile.
+                if s.profile.as_ref().is_some_and(|o| o.who.user == user) {
+                    s.art.extend(p.lists.iter().map(|l| (l.0.clone(), l.2.clone())));
+                    s.profile = Some(Arc::new(p));
+                }
+            });
+        });
+    }
+
+    fn artist(&mut self, uri: String, name: String) {
+        if self.demo {
+            return self.s.set(|s| s.artist = Some(Arc::new(demo::artist(&uri))));
+        }
+        let Some(session) = self.session.clone() else { return };
+        let blank = Artist { who: Person { user: uri.clone(), name, art: String::new() }, loading: true, ..Default::default() };
+        self.s.set(|s| s.artist = Some(Arc::new(blank.clone())));
+        let s = self.s.clone();
+        tokio::spawn(async move {
+            let a = artists::visit(&session, &uri, &session.username()).await.unwrap_or_else(|e| {
+                log::warn!("could not load an artist: {e}");
+                Artist { loading: false, failed: true, ..blank }
+            });
+            s.set(|s| {
+                if s.artist.as_ref().is_some_and(|o| o.who.user == uri) {
+                    s.art.extend(a.albums.iter().chain(&a.singles).map(|r| (r.uri.clone(), r.art.clone())));
+                    s.artist = Some(Arc::new(a));
                 }
             });
         });
@@ -678,6 +806,29 @@ impl Engine {
                 s.notice = e;
             }),
             Cmd::Open { uri, title } => self.open(uri, title),
+            Cmd::Profile(user) => self.profile(user),
+            Cmd::Artist { uri, name } => self.artist(uri, name),
+            Cmd::Like(uri, on) => self.like(uri, on),
+            Cmd::PlayNext(uri) => self.play_next(uri),
+            Cmd::Enqueue(uri) => self.enqueue(uri),
+            Cmd::PlayNow(uri) if self.heard.is_some() && !self.order.is_empty() => {
+                self.insert(self.dec, uri);
+                self.load(self.dec + 1, 0);
+            }
+            Cmd::PlayNow(uri) => self.play_next(uri),
+            Cmd::Jump(n, uri) => {
+                if let Some(h) = self.heard && !self.order.is_empty() {
+                    let pos = (h + 1 + n) % self.order.len();
+                    if self.uri(pos) == Some(&uri) {
+                        self.load(pos, 0);
+                    }
+                }
+            }
+            Cmd::PlayAll(l) => {
+                let from = if self.s.state.lock().unwrap().shuffle { dice() as usize % l.len().max(1) } else { 0 };
+                self.queue = l;
+                self.play_at(from);
+            }
             Cmd::Search(q) => {
                 let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
                 if self.demo || q.is_empty() {
@@ -919,13 +1070,12 @@ impl Engine {
 
     /// Rebuild the play order with queue item `cur` current.
     fn reorder(&mut self, cur: usize, shuffle: bool) {
+        self.changes += 1;
+        self.added = 0;
         self.order = (0..self.queue.len()).collect();
         self.dec = cur;
         if shuffle {
-            let mut r = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.as_nanos() as u64)
-                | 1;
+            let mut r = dice();
             self.order.swap(0, cur);
             for i in (2..self.order.len()).rev() {
                 r ^= r << 13;
@@ -935,6 +1085,81 @@ impl Engine {
             }
             self.dec = 0;
         }
+    }
+
+    fn play_next(&mut self, uri: String) {
+        if self.heard.is_none() || self.order.is_empty() {
+            self.queue = Arc::new(vec![uri]);
+            return self.play_at(0);
+        }
+        // What is already being decoded, or handed to Soloist, stays in front of it.
+        let after = self.queued.filter(|q| *q > self.dec).unwrap_or(self.dec);
+        self.insert(after, uri.clone());
+        self.say("Playing next:", &uri);
+    }
+
+    fn enqueue(&mut self, uri: String) {
+        if self.heard.is_none() || self.order.is_empty() {
+            return self.play_next(uri);
+        }
+        let after = self.queued.unwrap_or(0).max(self.dec).max(self.added).min(self.order.len() - 1);
+        self.insert(after, uri.clone());
+        self.say("Added to queue:", &uri);
+    }
+
+    /// Put a song into the play order, behind the one at `after`.
+    fn insert(&mut self, after: usize, uri: String) {
+        let at = self.order[after] + 1;
+        Arc::make_mut(&mut self.queue).insert(at, uri);
+        self.order.iter_mut().filter(|o| **o >= at).for_each(|o| *o += 1);
+        self.order.insert(after + 1, at);
+        self.added = if self.added > after { self.added + 1 } else { after + 1 };
+        self.changes += 1;
+    }
+
+    fn say(&self, what: &'static str, uri: &str) {
+        self.s.set(|s| {
+            let name = s.meta.get(uri).map_or("", |m| m.name.as_str());
+            s.notice = format!("{} {name}", crate::i18n::tr(s.set.lang, what));
+        });
+    }
+
+    /// Keep the list of what is coming up in step with the play order.
+    fn show_next(&mut self) {
+        let round = self.s.state.lock().unwrap().repeat == Repeat::All;
+        let now = (self.heard, self.changes, round);
+        if self.shown == now {
+            return;
+        }
+        self.shown = now;
+        let (h, n) = (self.heard.map_or(0, |h| h + 1), self.order.len());
+        let until = if round && h > 0 { h + n.saturating_sub(1) } else { n };
+        let next = (h..until).take(100).filter_map(|p| self.uri(p % n).cloned()).collect();
+        self.s.set(|s| s.next = Arc::new(next));
+    }
+
+    fn like(&mut self, uri: String, on: bool) {
+        let mark = |s: &mut State, uri: &str, on: bool| {
+            if let Some(l) = &mut s.likes {
+                let k = likes::key(uri);
+                if on { l.insert(k) } else { l.remove(&k) };
+            }
+        };
+        self.s.set(|s| {
+            mark(s, &uri, on);
+            s.notice = crate::i18n::tr(s.set.lang, if on { "Saved to Liked Songs" } else { "Removed from Liked Songs" }).into();
+        });
+        let Some(session) = self.session.clone().filter(|_| !self.demo) else { return };
+        let s = self.s.clone();
+        tokio::spawn(async move {
+            if let Err(e) = likes::save(&session, &uri, on).await {
+                log::warn!("could not change Liked Songs: {e}");
+                s.set(|s| {
+                    mark(s, &uri, !on);
+                    s.notice = crate::i18n::tr(s.set.lang, "Spotify did not accept this change to your Liked Songs.").into();
+                });
+            }
+        });
     }
 
     fn uri(&self, pos: usize) -> Option<&String> {
@@ -1082,6 +1307,7 @@ impl Engine {
                     // Something else was chosen from the phone or the Spotify app: follow along.
                     (self.queue, self.order, self.dec) = (Arc::new(vec![u]), vec![0], 0);
                     (self.heard, self.queued) = (None, None);
+                    self.changes += 1;
                     self.s.mixer.external(0, 0, true);
                 }
             }
@@ -1156,10 +1382,11 @@ impl Engine {
         tokio::spawn(async move {
             let recent = tokio::task::spawn_blocking(|| crate::store::recent(24)).await.unwrap_or_default();
             s.set(|st| st.home.recent = recent.clone());
-            let likes = match tracks(&session, &format!("spotify:user:{user}:collection")).await {
+            let likes = match songs(&session, &format!("spotify:user:{user}:collection")).await {
                 Ok(l) => l,
                 Err(e) => return log::warn!("liked songs: {e}"),
             };
+            s.set(|st| st.likes = Some(likes.iter().map(|u| likes::key(u)).collect()));
             let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
             let picks = daily(&likes, 24, day);
             let seeds = recent.iter().filter(|u| u.starts_with("spotify:track:")).take(3).chain(picks.iter().rev());
@@ -1403,6 +1630,7 @@ impl Engine {
                 });
             }
         }
+        self.show_next();
     }
 
     /// A Spotify song should be sounding but nothing has arrived.
@@ -1650,9 +1878,13 @@ async fn playlists(s: &Session) -> Res<Vec<(String, String, String)>> {
         .collect())
 }
 
-async fn tracks(s: &Session, uri: &str) -> Res<Vec<String>> {
+/// The songs of a list. For a playlist, also says whose it is.
+async fn tracks(s: &Session, uri: &str, owner: &mut String) -> Res<Vec<String>> {
     if uri.contains(":playlist:") {
         let p = Playlist::get(s, &SpotifyUri::from_uri(uri)?).await?;
+        if let SpotifyUri::Playlist { user: Some(u), .. } = &p.id {
+            owner.clone_from(u);
+        }
         return Ok(p
             .tracks()
             .filter_map(|t| t.to_uri().ok())
@@ -1689,12 +1921,23 @@ pub async fn meta(s: &Session, uri: &str) -> Res<Meta> {
     let cover = covers.iter().max_by_key(|i| i.width).and_then(|i| i.id.to_base16().ok()).unwrap_or_default();
     Ok(Meta {
         artist: t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
+        artists: t.artists.iter().filter_map(|a| Some((a.name.clone(), a.id.to_uri().ok()?))).collect(),
         name: t.name,
         album: t.album.name,
         ms: t.duration.max(0) as u32,
         cover,
         thumb: small.map_or(String::new(), |s| format!("img:{s}")),
     })
+}
+
+/// The songs behind any address Spotify can list.
+pub async fn songs(s: &Session, uri: &str) -> Res<Vec<String>> {
+    tracks(s, uri, &mut String::new()).await
+}
+
+/// Any number but zero.
+fn dice() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1
 }
 
 /// `n` songs that stay the same for a day and differ the next.
@@ -2008,6 +2251,61 @@ mod tests {
         e.solo_event(Ev::Status(Solo::Ready));
         assert_eq!(told(&mut rx), ["play spotify:track:1"]);
         assert!(!e.s.state.lock().unwrap().refused);
+    }
+
+    #[tokio::test]
+    async fn songs_can_be_put_next() {
+        let (mut e, mut rx) = with_soloist(4);
+        let next = |e: &mut Engine| {
+            e.show_next();
+            e.s.state.lock().unwrap().next.iter().map(|u| u.rsplit(':').next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        e.solo_here = true;
+        e.play_at(1);
+        e.pending = false;
+        e.heard = Some(1);
+        assert_eq!(next(&mut e), ["2", "3"]);
+        e.play_next("spotify:track:x".into());
+        e.play_next("spotify:track:y".into());
+        assert_eq!(next(&mut e), ["y", "x", "2", "3"]);
+        // One that Soloist already has comes first.
+        e.queued = Some(2);
+        e.play_next("spotify:track:z".into());
+        assert_eq!(next(&mut e), ["y", "z", "x", "2", "3"]);
+        e.s.set(|s| s.repeat = Repeat::All);
+        assert_eq!(next(&mut e), ["y", "z", "x", "2", "3", "0"]);
+        // The rest keeps its place through shuffling, and nothing is lost.
+        told(&mut rx);
+        e.cmd(Cmd::Jump(2, "spotify:track:gone".into())).await;
+        assert!(told(&mut rx).is_empty());
+        e.cmd(Cmd::Jump(2, "spotify:track:x".into())).await;
+        assert_eq!(told(&mut rx), ["play spotify:track:x"]);
+        e.heard = Some(e.dec);
+        e.cmd(Cmd::Shuffle).await;
+        e.play_next("spotify:track:w".into());
+        let n = next(&mut e);
+        assert_eq!((n[0].as_str(), n.len()), ("w", 7));
+        let mut o = e.order.clone();
+        o.sort();
+        assert!(o.into_iter().eq(0..8) && e.uri(e.dec).unwrap() == "spotify:track:x");
+        // Added songs line up behind each other; playing one at once keeps them.
+        let (mut e, _rx) = with_soloist(3);
+        e.solo_here = true;
+        e.play_at(0);
+        e.heard = Some(0);
+        e.enqueue("spotify:track:a".into());
+        e.enqueue("spotify:track:b".into());
+        e.play_next("spotify:track:c".into());
+        e.enqueue("spotify:track:d".into());
+        assert_eq!(next(&mut e), ["c", "a", "b", "d", "1", "2"]);
+        e.cmd(Cmd::PlayNow("spotify:track:e".into())).await;
+        assert_eq!(e.uri(e.dec).unwrap(), "spotify:track:e");
+        e.heard = Some(e.dec);
+        assert_eq!(next(&mut e), ["c", "a", "b", "d", "1", "2"]);
+        // With nothing on, it simply plays.
+        let (mut e, mut rx) = with_soloist(0);
+        e.play_next("spotify:track:0".into());
+        assert_eq!(told(&mut rx), ["activate", "play spotify:track:0"]);
     }
 
     #[test]

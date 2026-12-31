@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod artists;
 mod covers;
 mod demo;
 mod discord;
@@ -6,9 +7,13 @@ mod dsp;
 mod engine;
 mod gfx;
 mod i18n;
+mod likes;
 mod local;
 mod logfile;
+#[cfg(windows)]
+mod media;
 mod mixer;
+mod people;
 mod soloist;
 mod store;
 mod ui;
@@ -43,6 +48,10 @@ struct App {
     /// Window size to return to from the mini player.
     full: Option<winit::dpi::PhysicalSize<u32>>,
     dropped: Vec<std::path::PathBuf>,
+    #[cfg(windows)]
+    media: Option<media::Media>,
+    #[cfg(windows)]
+    tx: tokio::sync::mpsc::UnboundedSender<engine::Cmd>,
 }
 
 impl App {
@@ -82,6 +91,11 @@ impl App {
         let s = w.inner_size();
         ui.g.size = (s.width as i32, s.height as i32);
         self.ui = Some(ui);
+        #[cfg(windows)]
+        if let Ok(raw_window_handle::RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) {
+            let m = media::Media::new(h.hwnd.get(), self.shared.clone(), self.tx.clone());
+            self.media = m.inspect_err(|e| log::warn!("no media controls: {e}")).ok();
+        }
         self.win = Some((w, surf, ctx));
         self.poke();
         Ok(())
@@ -131,6 +145,10 @@ impl ApplicationHandler<()> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
         if self.shared.state.lock().unwrap().restart.is_some() {
             return el.exit();
+        }
+        #[cfg(windows)]
+        if let Some(m) = &mut self.media {
+            m.update(&self.shared);
         }
         self.poke();
     }
@@ -183,6 +201,8 @@ impl ApplicationHandler<()> for App {
                     ui.presses.push_back(ui.mouse);
                 }
             }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => ui.right = true,
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Back, .. } => ui.key(ui::Press::Return),
             WindowEvent::MouseWheel { delta, .. } => {
                 ui.wheel += match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 56.0,
@@ -271,7 +291,7 @@ fn main() {
     let link = engine::start(std::env::args().any(|a| a == "--demo"), wake);
     let now = Instant::now();
     let (shared, tx) = link.clone();
-    let mut app = App { shared: shared.clone(), ui: None, parts: Some(link), win: None, mods: ModifiersState::empty(), hidden: false, awake: now, next: now, full: None, dropped: vec![] };
+    let mut app = App { shared: shared.clone(), ui: None, parts: Some(link), win: None, mods: ModifiersState::empty(), hidden: false, awake: now, next: now, full: None, dropped: vec![], #[cfg(windows)] media: None, #[cfg(windows)] tx: tx.clone() };
     el.run_app(&mut app).expect("run");
     shared.close();
     let (done, wait) = std::sync::mpsc::channel();

@@ -4,6 +4,8 @@ use crate::engine::{Cmd, Line, Meta, Repeat, Shared, Sleep, State, Status};
 use crate::i18n::{LANGS, tr};
 use crate::gfx::{BANDS, Color, Face, Gfx, Rect, Scene, rect, white};
 use crate::mixer::TAP;
+use crate::likes;
+use crate::people::{self, Person};
 use crate::soloist::{self, Solo};
 use crate::update::{self, Update};
 use std::collections::HashMap;
@@ -36,6 +38,11 @@ const PIP: char = '\u{e3af}';
 const TROPHY: char = '\u{e373}';
 const MOON: char = '\u{e11e}';
 const HOME: char = '\u{e0f5}';
+const RETURN: char = '\u{e048}';
+const PERSON: char = '\u{e468}';
+const ADD: char = '\u{e23f}';
+/// The heart, filled in.
+const LIKED: char = '\u{f001}';
 const NOTE: char = '\u{e122}';
 const RADIO: char = '\u{e142}';
 const CHECK: char = '\u{e06c}';
@@ -66,6 +73,17 @@ enum Pane {
     List,
     Year,
     Settings,
+    Profile,
+    Artist,
+}
+
+/// Somewhere to go back to.
+#[derive(Clone, PartialEq)]
+enum Place {
+    Home,
+    List { uri: String, title: String },
+    Profile(String),
+    Artist { uri: String, name: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,6 +107,7 @@ pub enum Press {
     Fullscreen,
     Paste,
     Mini,
+    Return,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,6 +137,21 @@ pub struct Ui {
     /// Set when a press on empty mini-player space should move the window.
     pub grab: bool,
     pane: Pane,
+    /// The way here, with how far each page was scrolled.
+    trail: Vec<(Place, f32)>,
+    /// Where to scroll once the page that was returned to is there.
+    resume: Option<f32>,
+    /// Which of an artist's song lists are shown in full.
+    more: [bool; 2],
+    /// The queue is open.
+    queue: bool,
+    queue_scroll: f32,
+    /// The right button was pressed since the last frame.
+    pub right: bool,
+    /// Where a song's menu was opened, and for which song.
+    menu: Option<((f32, f32), String)>,
+    /// Pointer hits in here belong to a panel on top.
+    over: Option<Rect>,
     typing_id: bool,
     /// Pointer hits outside this are ignored: rows under the player bar.
     within: Option<Rect>,
@@ -166,11 +200,15 @@ fn label(code: char, mini: bool) -> &'static str {
         MAX if mini => "Leave mini player",
         MAX => "Full screen",
         MIN => "Leave full screen",
-        DOWN | LIST => "Back to library",
+        DOWN => "Back to library",
+        LIST => "Queue",
+        HEART => "Save to Liked Songs",
+        LIKED => "Remove from Liked Songs",
         SPARK => "Next scene",
         BLEND => "Crossfade",
         PIP => "Mini player",
         CLOSE => "Close",
+        RETURN => "Back",
         _ => "",
     }
 }
@@ -192,6 +230,9 @@ impl Ui {
             mini: false,
             grab: false,
             pane: Pane::Home,
+            trail: vec![], resume: None,
+            more: [false; 2], queue: false, queue_scroll: 0.0,
+            right: false, menu: None, over: None,
             typing_id: false,
             within: None,
             lang: 0,
@@ -238,6 +279,59 @@ impl Ui {
         self.send(Cmd::Local(p));
     }
 
+    /// Open a page.
+    fn show(&mut self, p: Place) {
+        self.typing_id = false;
+        match p {
+            Place::Home => self.pane = Pane::Home,
+            Place::List { uri, title } => {
+                self.pane = Pane::List;
+                self.send(if uri.is_empty() { Cmd::Local(vec![]) } else { Cmd::Open { uri, title } });
+            }
+            Place::Profile(user) => {
+                self.pane = Pane::Profile;
+                self.send(Cmd::Profile(user));
+            }
+            Place::Artist { uri, name } => {
+                self.pane = Pane::Artist;
+                self.more = [false; 2];
+                self.send(Cmd::Artist { uri, name });
+            }
+        }
+        (self.scroll, self.scroll_to) = (0.0, 0.0);
+    }
+
+    /// Open a page from another one, which can be returned to.
+    fn follow(&mut self, st: &State, to: Place) {
+        let here = match self.pane {
+            Pane::Home => Place::Home,
+            Pane::List => Place::List { uri: st.uri.clone(), title: st.title.clone() },
+            Pane::Profile => match &st.profile {
+                Some(p) => Place::Profile(p.who.user.clone()),
+                None => Place::Home,
+            },
+            Pane::Artist => match &st.artist {
+                Some(a) => Place::Artist { uri: a.who.user.clone(), name: a.who.name.clone() },
+                None => Place::Home,
+            },
+            _ => Place::Home,
+        };
+        if here != to {
+            self.trail.push((here, self.scroll_to));
+            if self.trail.len() > 50 {
+                self.trail.remove(0);
+            }
+        }
+        self.show(to);
+    }
+
+    fn back(&mut self) {
+        if let Some((p, at)) = self.trail.pop() {
+            self.show(p);
+            self.resume = Some(at);
+        }
+    }
+
     fn go(&mut self, v: View) {
         self.view = v;
         self.fullscreen = v == View::Cinema;
@@ -257,7 +351,16 @@ impl Ui {
                 Press::Escape | Press::Search => self.query = None,
                 Press::Enter => {
                     let q = self.query.take().unwrap_or_default();
-                    if !q.trim().is_empty() {
+                    if let Some(user) = people::account(&q) {
+                        self.trail.clear();
+                        self.show(Place::Profile(user));
+                        self.go(View::Library);
+                    } else if let Some(uri) = crate::engine::link(q.trim()).filter(|u| u.contains(":artist:")) {
+                        self.trail.clear();
+                        self.show(Place::Artist { uri, name: String::new() });
+                        self.go(View::Library);
+                    } else if !q.trim().is_empty() {
+                        self.trail.clear();
                         self.pane = Pane::List;
                         self.send(Cmd::Search(q));
                         self.go(View::Library);
@@ -294,11 +397,14 @@ impl Ui {
         let vol = self.s.state.lock().unwrap().set.volume;
         match k {
             Press::Search | Press::Char('/') => self.query = Some(String::new()),
+            Press::Escape if self.menu.is_some() => self.menu = None,
             Press::Escape if self.mini => self.mini = false,
             Press::Escape => match self.view {
                 View::Cinema => self.go(View::Player),
-                _ => self.go(View::Library),
+                View::Player => self.go(View::Library),
+                View::Library => self.back(),
             },
+            Press::Return if self.view == View::Library && !self.mini => self.back(),
             Press::Mini | Press::Char('m') => {
                 let on = !self.mini;
                 self.go(if self.view == View::Cinema { View::Player } else { self.view });
@@ -323,8 +429,13 @@ impl Ui {
         }
     }
 
+    /// The pointer is on a panel that lies over what is being drawn.
+    fn covered(&self) -> bool {
+        self.over.is_some_and(|o| o.has(self.mouse))
+    }
+
     fn hot(&mut self, r: Rect) -> bool {
-        let h = !self.modal && self.drag == Drag::None && r.has(self.mouse) && self.within.is_none_or(|w| w.has(self.mouse));
+        let h = !self.modal && self.drag == Drag::None && r.has(self.mouse) && !self.covered() && self.within.is_none_or(|w| w.has(self.mouse));
         self.pointer |= h;
         h
     }
@@ -418,7 +529,11 @@ impl Ui {
         self.tip = None;
         self.lang = st.set.lang;
         self.within = None;
-        self.modal = self.query.is_some();
+        self.over = None;
+        if self.menu.is_some() && self.right {
+            (self.menu, self.right) = (None, false);
+        }
+        self.modal = self.query.is_some() || self.menu.is_some();
         self.g.fade = 0.25 + 0.75 * self.enter;
         self.g.clip(None);
         let mut sc = Scene {
@@ -444,6 +559,9 @@ impl Ui {
         }
         self.g.fade = 1.0;
         self.g.clip(None);
+        if let Some((at, uri)) = self.menu.clone() {
+            self.song_menu(&st, at, uri, w, h);
+        }
         if let Some(q) = self.query.clone() {
             self.search(&q, w, h);
         }
@@ -465,6 +583,7 @@ impl Ui {
             self.presses.pop_front();
             self.click = false;
             self.wheel = 0.0;
+            self.right = false;
         }
         done
     }
@@ -556,6 +675,15 @@ impl Ui {
             self.listed = st.title.clone();
             (self.scroll, self.scroll_to) = (0.0, 0.0);
         }
+        let there = match self.pane {
+            Pane::List => !st.loading,
+            Pane::Profile => st.profile.as_ref().is_some_and(|p| !p.loading),
+            Pane::Artist => st.artist.as_ref().is_some_and(|a| !a.loading),
+            _ => true,
+        };
+        if there && let Some(at) = self.resume.take() {
+            (self.scroll, self.scroll_to) = (at, at);
+        }
         if self.notice.0 != st.notice {
             self.notice = (st.notice.clone(), Instant::now());
         }
@@ -613,6 +741,19 @@ impl Ui {
         let side = rect(12.0, 12.0, SIDE, h - 24.0);
         self.glass(side, 22.0, 0.42);
         self.g.text(Face::Bold, 20.0, 32.0, 48.0, white(1.0), "Lowglow");
+        if let Some(me) = &st.me {
+            let b = rect(SIDE - 32.0, 26.0, 30.0, 30.0);
+            let hot = self.hot(b);
+            self.name(6, b, "Your profile");
+            self.face(me, if hot { b.pad(1.0) } else { b });
+            if hot && self.click {
+                self.trail.clear();
+                self.show(Place::Profile(me.user.clone()));
+            }
+        }
+        if !self.trail.is_empty() && self.icon_button(RETURN, 18.0, SIDE - 54.0, 41.0, false) {
+            self.back();
+        }
         let mut y = 70.0;
         for (code, name) in [(HOME, "Home"), (SEARCH, "Search"), (HEART, "Liked Songs"), (FOLDER, "Local files"), (TROPHY, "Your year"), (GEAR, "Settings")] {
             let r = rect(20.0, y, SIDE - 16.0, 36.0);
@@ -636,6 +777,7 @@ impl Ui {
                     self.click = false; // or the box would take it as a click outside
                 } else {
                     (self.scroll, self.scroll_to, self.typing_id) = (0.0, 0.0, false);
+                    self.trail.clear();
                     self.pane = match code {
                         TROPHY => Pane::Year,
                         GEAR => Pane::Settings,
@@ -679,9 +821,8 @@ impl Ui {
             self.g.tile(st.art.get(uri).map_or("", |a| a), rect(r.x + 5.0, r.y + 5.0, 34.0, 34.0), 7.0, 1.0);
             self.g.fit(Face::Text, 14.0, r.x + 50.0, r.y + 27.0, r.w - 60.0, c, name);
             if hot && self.click && !on {
-                self.pane = Pane::List;
-                self.typing_id = false;
-                self.send(Cmd::Open { uri: uri.clone(), title: name.clone() });
+                self.trail.clear();
+                self.show(Place::List { uri: uri.clone(), title: name.clone() });
             }
         }
         self.g.clip(None);
@@ -689,7 +830,12 @@ impl Ui {
         let x = SIDE + 28.0;
         let mw = w - x - 16.0;
         // Everything ends above the player bar.
-        let main = rect(x, 0.0, mw, h - BAR - 24.0);
+        let mut main = rect(x, 0.0, mw, h - BAR - 24.0);
+        // The list of what is next stands beside the page, or on it where there is no room.
+        let next = self.queue.then(|| rect(w - 316.0, 12.0, 300.0, h - BAR - 40.0));
+        if next.is_some() {
+            if mw > 820.0 { main.w -= 314.0 } else { self.over = next }
+        }
         self.g.clip(Some(main));
         self.within = Some(main);
         match self.pane {
@@ -698,9 +844,15 @@ impl Ui {
             Pane::List => self.list(st, main),
             Pane::Year => self.year(st, main),
             Pane::Settings => self.settings(st, main),
+            Pane::Profile => self.profile(st, main),
+            Pane::Artist => self.artist(st, main),
         }
-        self.within = None;
+        (self.within, self.over) = (None, None);
         self.g.clip(None);
+        if let Some(r) = next {
+            self.glass(r, 22.0, if mw > 820.0 { 0.42 } else { 0.94 });
+            self.up_next(st, r);
+        }
         self.bar(st, rect(x, h - BAR - 16.0, mw, BAR));
         self.toast(st, x, mw, h);
     }
@@ -708,7 +860,7 @@ impl Ui {
     fn list(&mut self, st: &State, main: Rect) {
         let (x, mw) = (main.x, main.w);
         let max = (HEAD + st.list.len() as f32 * ROW + 20.0 - main.h).max(0.0);
-        if main.has(self.mouse) && !self.modal {
+        if main.has(self.mouse) && !self.modal && !self.covered() {
             self.scroll_to -= self.wheel;
         }
         self.scroll_to = self.scroll_to.clamp(0.0, max);
@@ -718,78 +870,296 @@ impl Ui {
         self.picture(st, &st.uri, art, 18.0);
         let tx = art.x + art.w + 24.0;
         let name = self.title(st);
-        let size = if self.g.width(Face::Bold, 38.0, &name) > mw - 270.0 { 27.0 } else { 38.0 };
-        self.g.fit(Face::Bold, size, tx, top + 88.0, mw - 270.0, white(1.0), &name);
+        let size = if self.g.width(Face::Bold, 38.0, &name) > mw - 310.0 { 27.0 } else { 38.0 };
+        self.g.fit(Face::Bold, size, tx, top + 88.0, mw - 310.0, white(1.0), &name);
         let sub = match (st.loading, st.list.len()) {
             (true, _) => tr(self.lang, "Loading…").to_string(),
             (_, 1) if self.lang == 0 => "1 song".into(),
             (_, 0) if st.title == "Local files" => tr(self.lang, "Drop music files or a folder onto this window to play them.").into(),
             (_, n) => format!("{n} {}", tr(self.lang, "songs")),
         };
-        self.g.fit(Face::Text, 14.0, tx, top + 114.0, mw - 270.0, white(0.62), &sub);
-        if !st.list.is_empty() {
-            let b = rect(x + mw - 72.0, top + 60.0, 56.0, 56.0);
+        self.g.fit(Face::Text, 14.0, tx, top + 114.0, mw - 310.0, white(0.62), &sub);
+        if let Some(o) = &st.owner {
+            let nw = self.g.width(Face::Bold, 13.5, &o.name).min(mw - 350.0);
+            let b = rect(tx - 4.0, top + 124.0, nw + 44.0, 30.0);
             let hot = self.hot(b);
-            let c = self.accent(if hot { 1.0 } else { 0.92 });
-            self.g.shadow(b, 28.0, 16.0, [c[0], c[1], c[2], 0.35]);
-            self.g.fill(b, 28.0, c);
-            self.g.play_mark(rect(b.x + 20.0, b.y + 17.0, 20.0, 22.0), [0.05, 0.04, 0.09, 1.0]);
-            if hot && self.click {
-                self.send(Cmd::Play(0));
+            self.name(7, b, "Open profile");
+            if hot {
+                self.g.fill(b, 15.0, white(0.10));
             }
+            self.face(o, rect(tx, b.y + 4.0, 22.0, 22.0));
+            self.g.fit(Face::Bold, 13.5, tx + 30.0, b.y + 20.0, nw + 1.0, white(if hot { 1.0 } else { 0.85 }), &o.name);
+            if hot && self.click {
+                self.follow(st, Place::Profile(o.user.clone()));
+                self.click = false;
+            }
+        }
+        if !st.list.is_empty() {
+            self.play_all(st, x + mw, top + 88.0, &st.list);
         }
         let first = ((self.scroll - HEAD) / ROW).max(0.0) as usize;
         let count = (main.h / ROW) as usize + 3;
         let mut need = vec![];
-        let wide = mw > 620.0;
         for (i, uri) in st.list.iter().enumerate().skip(first).take(count) {
             let r = rect(x, top + HEAD - 8.0 + i as f32 * ROW, mw, ROW - 4.0);
-            let on = st.now.as_ref().is_some_and(|n| n.0 == *uri);
-            let hot = self.hot(r);
-            if hot || on {
-                self.g.fill(r, 12.0, white(if on { 0.12 } else { 0.06 }));
-            }
-            if on {
-                for k in 0..3 {
-                    let v = if st.playing { 4.0 + 13.0 * self.bands[3 + k * 7] } else { 4.0 };
-                    let c = self.accent(1.0);
-                    self.g.fill(rect(x + 17.0 + k as f32 * 5.0, r.y + 34.0 - v, 3.0, v), 1.5, c);
-                }
-            } else if hot {
-                self.g.play_mark(rect(x + 18.0, r.y + 19.0, 12.0, 14.0), white(1.0));
-            } else {
-                let n = (i + 1).to_string();
-                let nw = self.g.width(Face::Text, 13.0, &n);
-                self.g.text(Face::Text, 13.0, x + 24.0 - nw / 2.0, r.y + 31.0, white(0.5), &n);
-            }
-            let thumb = st.meta.get(uri).map_or("", |m| m.thumb.as_str());
-            self.g.tile(thumb, rect(x + 46.0, r.y + 5.0, 42.0, 42.0), 8.0, 1.0);
-            match st.meta.get(uri) {
-                Some(m) if !m.name.is_empty() => {
-                    let tw = if wide { mw * 0.6 - 116.0 } else { mw - 172.0 };
-                    let c = if on { self.accent(1.0) } else { white(0.95) };
-                    self.g.fit(Face::Text, 14.5, x + 102.0, r.y + 23.0, tw, c, &m.name);
-                    self.g.fit(Face::Text, 12.5, x + 102.0, r.y + 41.0, tw, white(0.58), &m.artist);
-                    if wide {
-                        self.g.fit(Face::Text, 13.0, x + mw * 0.6, r.y + 31.0, mw * 0.4 - 80.0, white(0.58), &m.album);
-                    }
-                    self.g.text(Face::Text, 13.0, x + mw - 52.0, r.y + 31.0, white(0.58), &clock(m.ms as f32));
-                }
-                known => {
-                    self.g.fill(rect(x + 102.0, r.y + 14.0, 180.0, 9.0), 4.5, white(0.09));
-                    self.g.fill(rect(x + 102.0, r.y + 31.0, 110.0, 8.0), 4.0, white(0.06));
-                    if known.is_none() {
-                        need.push(uri.clone());
-                    }
-                }
-            }
-            if hot && self.click {
+            if self.song_row(st, i, uri, r, &mut need) {
                 self.send(Cmd::Play(i));
             }
         }
         if !need.is_empty() {
             self.send(Cmd::Need(need));
         }
+    }
+
+    /// The big play button of a page, ending at `right`, with shuffle beside it.
+    fn play_all(&mut self, st: &State, right: f32, cy: f32, list: &Arc<Vec<String>>) {
+        let b = rect(right - 72.0, cy - 28.0, 56.0, 56.0);
+        let hot = self.hot(b);
+        let c = self.accent(if hot { 1.0 } else { 0.92 });
+        self.g.shadow(b, 28.0, 16.0, [c[0], c[1], c[2], 0.35]);
+        self.g.fill(b, 28.0, c);
+        self.g.play_mark(rect(b.x + 20.0, b.y + 17.0, 20.0, 22.0), [0.05, 0.04, 0.09, 1.0]);
+        self.name(8, b, "Play");
+        if hot && self.click {
+            self.send(Cmd::PlayAll(list.clone()));
+        }
+        let s = rect(right - 122.0, cy - 19.0, 38.0, 38.0);
+        let hot = self.hot(s);
+        let on = st.shuffle;
+        self.tell(9, s, format!("{}: {}", tr(self.lang, "Shuffle"), tr(self.lang, if on { "On" } else { "Off" })));
+        let ink = if on { c } else { white(if hot { 1.0 } else { 0.72 }) };
+        self.g.fill(s, 19.0, if on { [c[0], c[1], c[2], 0.20] } else { white(if hot { 0.14 } else { 0.07 }) });
+        self.g.icon(SHUFFLE, 18.0, s.x + 19.0, s.y + 19.0, ink);
+        if hot && self.click {
+            self.send(Cmd::Shuffle);
+        }
+    }
+
+    /// Artist names, each leading to its page. True if one was clicked.
+    fn credits(&mut self, st: &State, m: &Meta, size: f32, x: f32, y: f32, max: f32, a: f32) -> bool {
+        if m.artists.is_empty() {
+            self.g.fit(Face::Text, size, x, y, max, white(a), &m.artist);
+            return false;
+        }
+        let (mut at, end) = (x, x + max);
+        for (i, (name, uri)) in m.artists.iter().enumerate() {
+            if i > 0 {
+                at = self.g.text(Face::Text, size, at, y, white(a), ", ");
+            }
+            if at + size > end {
+                break;
+            }
+            let w = self.g.width(Face::Text, size, name).min(end - at);
+            let r = rect(at, y - size, w, size * 1.45);
+            let hot = self.hot(r);
+            self.g.fit(Face::Text, size, at, y, w + 0.5, white(if hot { 1.0 } else { a }), name);
+            if hot {
+                self.g.fill(rect(at, y + 2.5, w, 1.0), 0.0, white(0.9));
+                if self.click {
+                    self.click = false;
+                    if self.view != View::Library {
+                        self.go(View::Library);
+                    }
+                    self.follow(st, Place::Artist { uri: uri.clone(), name: name.clone() });
+                    return true;
+                }
+            }
+            at += w;
+        }
+        false
+    }
+
+    /// A right click on a song opens its menu.
+    fn offer(&mut self, r: Rect, uri: &str) {
+        if self.right && self.hot(r) {
+            self.menu = Some((self.mouse, uri.into()));
+            self.right = false;
+        }
+    }
+
+    fn song_menu(&mut self, st: &State, at: (f32, f32), uri: String, w: f32, h: f32) {
+        self.modal = false;
+        let empty = Meta::default();
+        let m = st.meta.get(&uri).map_or(&empty, |m| m);
+        let l = self.lang;
+        let mut rows = vec![(LIST, tr(l, "Play next").to_string(), Some(Cmd::PlayNext(uri.clone())), None)];
+        rows.push((ADD, tr(l, "Add to queue").into(), Some(Cmd::Enqueue(uri.clone())), None));
+        if let Some(likes) = st.likes.as_ref().filter(|_| likes::can(&uri)) {
+            let on = likes.contains(&likes::key(&uri));
+            let code = if on { LIKED } else { HEART };
+            rows.push((code, tr(l, label(code, false)).into(), Some(Cmd::Like(uri.clone(), !on)), None));
+        }
+        for (name, uri) in m.artists.iter().take(3) {
+            rows.push((PERSON, format!("{} {name}", tr(l, "Go to")), None, Some(Place::Artist { uri: uri.clone(), name: name.clone() })));
+        }
+        let tw = rows.iter().map(|r| self.g.width(Face::Text, 13.5, &r.1)).fold(140.0, f32::max).min(300.0);
+        let (bw, bh) = (tw + 62.0, rows.len() as f32 * 36.0 + 12.0);
+        let b = rect(at.0.min(w - bw - 8.0), at.1.min(h - bh - 8.0), bw, bh);
+        self.g.shadow(rect(b.x, b.y + 8.0, b.w, b.h), 14.0, 24.0, [0.0, 0.0, 0.0, 0.5]);
+        self.g.glass(b, 14.0, [0.13, 0.13, 0.16, 0.97], 0.4);
+        for (i, (code, text, cmd, place)) in rows.into_iter().enumerate() {
+            let r = rect(b.x + 6.0, b.y + 6.0 + i as f32 * 36.0, b.w - 12.0, 36.0);
+            let hot = self.hot(r);
+            if hot {
+                self.g.fill(r, 9.0, white(0.12));
+            }
+            self.g.icon(code, 16.0, r.x + 20.0, r.y + 18.0, white(0.85));
+            self.g.fit(Face::Text, 13.5, r.x + 38.0, r.y + 23.0, tw + 1.0, white(0.96), &text);
+            if hot && self.click {
+                if let Some(c) = cmd {
+                    self.send(c);
+                }
+                if let Some(p) = place {
+                    if self.view != View::Library {
+                        self.go(View::Library);
+                    }
+                    self.follow(st, p);
+                }
+            }
+        }
+        if self.click {
+            (self.menu, self.click) = (None, false);
+        }
+    }
+
+    /// A button that saves this song, or shows that it is saved.
+    fn heart(&mut self, st: &State, uri: &str, cx: f32, cy: f32) {
+        let Some(l) = st.likes.as_ref().filter(|_| likes::can(uri)) else { return };
+        let on = l.contains(&likes::key(uri));
+        if self.icon_button(if on { LIKED } else { HEART }, 17.0, cx, cy, on) {
+            self.send(Cmd::Like(uri.into(), !on));
+        }
+    }
+
+    /// The queue: what is coming up, then what was played last.
+    fn up_next(&mut self, st: &State, r: Rect) {
+        const SLOT: f32 = 52.0;
+        const TITLE: f32 = 44.0;
+        let l = self.lang;
+        if self.icon_button(CLOSE, 16.0, r.x + r.w - 26.0, r.y + 28.0, false) {
+            self.queue = false;
+        }
+        self.g.text(Face::Bold, 19.0, r.x + 18.0, r.y + 34.0, white(1.0), tr(l, "Queue"));
+        let area = rect(r.x, r.y + 48.0, r.w, r.h - 56.0);
+        let recent = st.home.recent.iter().filter(|u| st.now.as_ref().is_none_or(|n| n.0 != **u)).collect::<Vec<_>>();
+        let first = if st.next.is_empty() { 58.0 } else { st.next.len() as f32 * SLOT };
+        let last = if recent.is_empty() { 0.0 } else { TITLE + 8.0 + recent.len() as f32 * SLOT };
+        if area.has(self.mouse) && !self.modal {
+            self.queue_scroll -= self.wheel;
+        }
+        self.queue_scroll = self.queue_scroll.clamp(0.0, (TITLE + first + last - area.h).max(0.0));
+        self.g.clip(Some(area));
+        let keep = self.within.replace(area);
+        let mut y = area.y - self.queue_scroll;
+        let mut need = vec![];
+        self.g.text(Face::Bold, 14.0, r.x + 18.0, y + 26.0, white(0.72), tr(l, "Up next"));
+        y += TITLE - 6.0;
+        if st.next.is_empty() {
+            self.para(13.0, r.x + 18.0, y + 14.0, r.w - 36.0, white(0.55), tr(l, "Nothing is waiting. Right-click a song to add it."));
+        }
+        for (i, uri) in st.next.iter().enumerate() {
+            let b = rect(r.x + 8.0, y + i as f32 * SLOT, r.w - 16.0, SLOT - 2.0);
+            if self.queue_row(st, uri, b, area, false, &mut need) {
+                self.send(Cmd::Jump(i, uri.clone()));
+            }
+        }
+        y += first + 14.0;
+        if !recent.is_empty() {
+            self.g.text(Face::Bold, 14.0, r.x + 18.0, y + 26.0, white(0.72), tr(l, "Recently played"));
+            y += TITLE - 6.0;
+        }
+        for (i, uri) in recent.into_iter().enumerate() {
+            let b = rect(r.x + 8.0, y + i as f32 * SLOT, r.w - 16.0, SLOT - 2.0);
+            if self.queue_row(st, uri, b, area, true, &mut need) {
+                self.send(Cmd::PlayNow(uri.clone()));
+            }
+        }
+        if !need.is_empty() {
+            self.send(Cmd::Need(need));
+        }
+        self.within = keep;
+        self.g.clip(None);
+    }
+
+    /// A song in the queue panel. True if it was clicked.
+    fn queue_row(&mut self, st: &State, uri: &String, b: Rect, area: Rect, heart: bool, need: &mut Vec<String>) -> bool {
+        if b.y + b.h < area.y || b.y > area.y + area.h {
+            return false;
+        }
+        let hot = self.hot(b);
+        if hot {
+            self.g.fill(b, 10.0, white(0.08));
+        }
+        self.offer(b, uri);
+        match st.meta.get(uri) {
+            Some(m) if !m.name.is_empty() => {
+                let w = b.w - if heart { 98.0 } else { 66.0 };
+                self.g.tile(&m.thumb, rect(b.x + 6.0, b.y + 5.0, 40.0, 40.0), 8.0, 1.0);
+                self.g.fit(Face::Text, 14.0, b.x + 56.0, b.y + 22.0, w, white(0.95), &m.name);
+                self.credits(st, m, 12.0, b.x + 56.0, b.y + 39.0, w, 0.58);
+                if heart {
+                    let (cx, cy) = (b.x + b.w - 21.0, b.y + b.h / 2.0);
+                    self.heart(st, uri, cx, cy);
+                    if rect(cx - 17.0, cy - 17.0, 34.0, 34.0).has(self.mouse) && likes::can(uri) {
+                        return false;
+                    }
+                }
+            }
+            known => {
+                self.g.fill(rect(b.x + 56.0, b.y + 14.0, 130.0, 9.0), 4.5, white(0.09));
+                if known.is_none() {
+                    need.push(uri.clone());
+                }
+            }
+        }
+        hot && std::mem::take(&mut self.click)
+    }
+
+    /// One numbered song. True if it was clicked.
+    fn song_row(&mut self, st: &State, i: usize, uri: &String, r: Rect, need: &mut Vec<String>) -> bool {
+        let (x, mw) = (r.x, r.w);
+        let wide = mw > 620.0;
+        let on = st.now.as_ref().is_some_and(|n| n.0 == *uri);
+        let hot = self.hot(r);
+        if hot || on {
+            self.g.fill(r, 12.0, white(if on { 0.12 } else { 0.06 }));
+        }
+        self.offer(r, uri);
+        if on {
+            for k in 0..3 {
+                let v = if st.playing { 4.0 + 13.0 * self.bands[3 + k * 7] } else { 4.0 };
+                let c = self.accent(1.0);
+                self.g.fill(rect(x + 17.0 + k as f32 * 5.0, r.y + 34.0 - v, 3.0, v), 1.5, c);
+            }
+        } else if hot {
+            self.g.play_mark(rect(x + 18.0, r.y + 19.0, 12.0, 14.0), white(1.0));
+        } else {
+            let n = (i + 1).to_string();
+            let nw = self.g.width(Face::Text, 13.0, &n);
+            self.g.text(Face::Text, 13.0, x + 24.0 - nw / 2.0, r.y + 31.0, white(0.5), &n);
+        }
+        let thumb = st.meta.get(uri).map_or("", |m| m.thumb.as_str());
+        self.g.tile(thumb, rect(x + 46.0, r.y + 5.0, 42.0, 42.0), 8.0, 1.0);
+        match st.meta.get(uri) {
+            Some(m) if !m.name.is_empty() => {
+                let tw = if wide { mw * 0.6 - 116.0 } else { mw - 172.0 };
+                let c = if on { self.accent(1.0) } else { white(0.95) };
+                self.g.fit(Face::Text, 14.5, x + 102.0, r.y + 23.0, tw, c, &m.name);
+                self.credits(st, m, 12.5, x + 102.0, r.y + 41.0, tw, 0.58);
+                if wide {
+                    self.g.fit(Face::Text, 13.0, x + mw * 0.6, r.y + 31.0, mw * 0.4 - 80.0, white(0.58), &m.album);
+                }
+                self.g.text(Face::Text, 13.0, x + mw - 52.0, r.y + 31.0, white(0.58), &clock(m.ms as f32));
+            }
+            known => {
+                self.g.fill(rect(x + 102.0, r.y + 14.0, 180.0, 9.0), 4.5, white(0.09));
+                self.g.fill(rect(x + 102.0, r.y + 31.0, 110.0, 8.0), 4.0, white(0.06));
+                if known.is_none() {
+                    need.push(uri.clone());
+                }
+            }
+        }
+        hot && self.click
     }
 
     /// The picture of a list; lists of our own get a coloured one with an icon.
@@ -867,8 +1237,7 @@ impl Ui {
             if hot && self.click {
                 match list {
                     Some((uri, name)) => {
-                        self.pane = Pane::List;
-                        self.send(Cmd::Open { uri: uri.clone(), title: name.clone() });
+                        self.follow(st, Place::List { uri: uri.clone(), title: name.clone() });
                     }
                     None => self.likes(st),
                 }
@@ -892,10 +1261,14 @@ impl Ui {
                 let m = known.map_or(&empty, |m| m);
                 let r = rect(x + i as f32 * (cw + gap), y, cw, ch);
                 let mix = k == 2;
-                let sub = if mix { tr(l, "Songs like this one") } else { &m.artist };
+                let sub = if mix { tr(l, "Songs like this one") } else { "" };
+                self.offer(r, uri);
                 let hit = self.tile_card(r, &m.name, sub, mix, |g, a| {
                     g.tile(&m.thumb, a, 12.0, 1.0);
                 });
+                if !mix && self.credits(st, m, 12.5, r.x + 2.0, r.y + cw + 39.0, cw - 4.0, 0.58) {
+                    return;
+                }
                 if hit && mix {
                     self.pane = Pane::List;
                     let name = if m.name.is_empty() { "Mix".into() } else { format!("{} · Mix", m.name) };
@@ -924,8 +1297,212 @@ impl Ui {
             if self.tile_card(r, name, "", true, |g, a| {
                 g.tile(art, a, 12.0, 1.0);
             }) {
-                self.pane = Pane::List;
-                self.send(Cmd::Open { uri: uri.clone(), title: name.clone() });
+                self.follow(st, Place::List { uri: uri.clone(), title: name.clone() });
+            }
+        }
+    }
+
+    /// Someone's round picture, or their initial.
+    fn face(&mut self, p: &Person, r: Rect) {
+        if !p.art.is_empty() && self.g.tile(&p.art, r, r.w / 2.0, 1.0) {
+            return;
+        }
+        // The same person always gets the same colour.
+        let n = p.user.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let c = [[0.36, 0.42, 0.86], [0.78, 0.36, 0.52], [0.24, 0.58, 0.56], [0.80, 0.50, 0.28], [0.54, 0.38, 0.80]][n as usize % 5];
+        self.g.fill(r, r.w / 2.0, [c[0], c[1], c[2], 1.0]);
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        match p.name.chars().next().filter(|c| c.is_alphanumeric()) {
+            Some(ch) => {
+                let (t, size) = (ch.to_uppercase().to_string(), r.w * 0.44);
+                let tw = self.g.width(Face::Bold, size, &t);
+                self.g.text(Face::Bold, size, cx - tw / 2.0, cy + size * 0.36, white(0.96), &t);
+            }
+            None => self.g.icon(PERSON, r.w * 0.5, cx, cy, white(0.96)),
+        }
+    }
+
+    /// Someone's page: their public playlists and the people around them.
+    fn profile(&mut self, st: &State, main: Rect) {
+        let (x, w, l) = (main.x, main.w, self.lang);
+        let Some(p) = st.profile.clone() else { return };
+        let gap = 14.0;
+        let grid = |min: f32| {
+            let n = (((w + gap) / (min + gap)) as usize).max(2);
+            (n, (w + gap) / n as f32 - gap)
+        };
+        let ((n, cw), (pn, pw)) = (grid(158.0), grid(118.0));
+        let (ch, ph) = (cw + 36.0, pw + 34.0);
+        let tall = |count: usize, n: usize, h: f32| if count == 0 { 0.0 } else { 46.0 + count.div_ceil(n) as f32 * (h + 8.0) };
+        let y0 = self.scrolled(main, 190.0 + tall(p.lists.len(), n, ch) + tall(p.follows.len(), pn, ph) + tall(p.fans.len(), pn, ph));
+        let top = y0 + 8.0;
+        let face = rect(x + 8.0, top + 12.0, 140.0, 140.0);
+        self.g.shadow(rect(face.x, face.y + 8.0, face.w, face.h), 70.0, 24.0, [0.0, 0.0, 0.0, 0.4]);
+        self.face(&p.who, face);
+        let (tx, room) = (face.x + face.w + 24.0, w - 190.0);
+        self.g.text(Face::Text, 13.0, tx, top + 50.0, white(0.62), tr(l, "Profile"));
+        let size = if self.g.width(Face::Bold, 38.0, &p.who.name) > room { 27.0 } else { 38.0 };
+        self.g.fit(Face::Bold, size, tx, top + 92.0, room, white(1.0), &p.who.name);
+        let mut facts = vec![];
+        if p.loading {
+            facts.push(tr(l, "Loading…").to_string());
+        } else if p.failed {
+            facts.push(tr(l, "Spotify did not show this profile.").to_string());
+        } else {
+            let one = |n: u64, a: &'static str, many: &'static str| format!("{n} {}", tr(l, if n == 1 { a } else { many }));
+            facts.push(one(p.lists.len() as u64, "public playlist", "public playlists"));
+            facts.extend(p.followers.map(|n| one(n, "follower", "followers")));
+            facts.extend(p.following.map(|n| format!("{n} {}", tr(l, "following"))));
+        }
+        self.g.fit(Face::Text, 14.0, tx, top + 120.0, room, white(0.62), &facts.join("  ·  "));
+        if p.failed && self.chip(tx, top + 132.0, tr(l, "Try again"), true).1 {
+            self.send(Cmd::Profile(p.who.user.clone()));
+        }
+
+        let mut y = y0 + 182.0;
+        let seen = |r: Rect| r.y < main.y + main.h && r.y + r.h > main.y;
+        if !p.lists.is_empty() {
+            self.g.text(Face::Bold, 20.0, x + 4.0, y + 24.0, white(1.0), tr(l, "Public playlists"));
+            y += 40.0;
+            for (i, (uri, name, art)) in p.lists.iter().enumerate() {
+                let r = rect(x + (i % n) as f32 * (cw + gap), y + (i / n) as f32 * (ch + 8.0), cw, ch);
+                if seen(r) && self.tile_card(r, name, "", true, |g, a| {
+                    g.tile(art, a, 12.0, 1.0);
+                }) {
+                    self.follow(st, Place::List { uri: uri.clone(), title: name.clone() });
+                }
+            }
+            y += p.lists.len().div_ceil(n) as f32 * (ch + 8.0) + 6.0;
+        }
+        for (title, who) in [("Following", &p.follows), ("Followers", &p.fans)] {
+            if who.is_empty() {
+                continue;
+            }
+            self.g.text(Face::Bold, 20.0, x + 4.0, y + 24.0, white(1.0), tr(l, title));
+            y += 40.0;
+            if let Some(o) = self.people(who, rect(x, y, pw, ph), pn, gap, main) {
+                self.follow(st, Place::Profile(o.user.clone()));
+            }
+            y += who.len().div_ceil(pn) as f32 * (ph + 8.0) + 6.0;
+        }
+    }
+
+    /// Rows of round pictures; `first` is where the first one goes. Returns who was clicked.
+    fn people<'a>(&mut self, who: &'a [Person], first: Rect, n: usize, gap: f32, main: Rect) -> Option<&'a Person> {
+        let (pw, ph) = (first.w, first.h);
+        let mut went = None;
+        for (i, o) in who.iter().enumerate() {
+            let r = rect(first.x + (i % n) as f32 * (pw + gap), first.y + (i / n) as f32 * (ph + 8.0), pw, ph);
+            if r.y > main.y + main.h || r.y + r.h < main.y {
+                continue;
+            }
+            let hot = self.hot(r);
+            if hot {
+                self.g.fill(r.pad(6.0), 16.0, white(0.08));
+            }
+            self.face(o, rect(r.x + 8.0, r.y + 4.0, pw - 16.0, pw - 16.0));
+            let tw = self.g.width(Face::Bold, 13.5, &o.name).min(pw - 4.0);
+            self.g.fit(Face::Bold, 13.5, r.x + (pw - tw) / 2.0, r.y + pw + 12.0, pw - 3.0, white(0.96), &o.name);
+            if hot && self.click {
+                self.click = false;
+                went = Some(o);
+            }
+        }
+        went
+    }
+
+    fn artist(&mut self, st: &State, main: Rect) {
+        let (x, w, l) = (main.x, main.w, self.lang);
+        let Some(a) = st.artist.clone() else { return };
+        let gap = 14.0;
+        let grid = |min: f32| {
+            let n = (((w + gap) / (min + gap)) as usize).max(2);
+            (n, (w + gap) / n as f32 - gap)
+        };
+        let ((n, cw), (pn, pw)) = (grid(158.0), grid(118.0));
+        let (ch, ph) = (cw + 52.0, pw + 34.0);
+        let songs = [("Popular", &a.top, 5), ("Songs you like", &a.liked, 5)];
+        let rows = |k: usize, l: &Vec<String>, few: usize| if self.more[k] { l.len() } else { l.len().min(few) };
+        let shown = [rows(0, &a.top, 5), rows(1, &a.liked, 5)];
+        let block = |count: usize, len: usize| if len == 0 { 0.0 } else { 50.0 + count as f32 * ROW + if len > 5 { 46.0 } else { 6.0 } };
+        let tall = |count: usize, n: usize, h: f32| if count == 0 { 0.0 } else { 46.0 + count.div_ceil(n) as f32 * (h + 8.0) };
+        let y0 = self.scrolled(
+            main,
+            190.0 + block(shown[0], a.top.len()) + block(shown[1], a.liked.len()) + tall(a.albums.len(), n, ch) + tall(a.singles.len(), n, ch) + tall(a.similar.len(), pn, ph),
+        );
+        let top = y0 + 8.0;
+        let face = rect(x + 8.0, top + 12.0, 140.0, 140.0);
+        self.g.shadow(rect(face.x, face.y + 8.0, face.w, face.h), 70.0, 24.0, [0.0, 0.0, 0.0, 0.4]);
+        self.face(&a.who, face);
+        let (tx, room) = (face.x + face.w + 24.0, w - 310.0);
+        self.g.text(Face::Text, 13.0, tx, top + 50.0, white(0.62), tr(l, "Artist"));
+        let size = if self.g.width(Face::Bold, 38.0, &a.who.name) > room { 27.0 } else { 38.0 };
+        self.g.fit(Face::Bold, size, tx, top + 92.0, room, white(1.0), &a.who.name);
+        let facts = if a.loading {
+            tr(l, "Loading…").to_string()
+        } else if a.failed {
+            tr(l, "Spotify did not show this artist.").to_string()
+        } else {
+            let one = |n: usize, a: &'static str, many: &'static str| (n > 0).then(|| format!("{n} {}", tr(l, if n == 1 { a } else { many })));
+            let f = [one(a.albums.len(), "album", "albums"), one(a.singles.len(), "single or EP", "singles and EPs"), one(a.liked.len(), "liked song", "liked songs")];
+            f.into_iter().flatten().collect::<Vec<_>>().join("  ·  ")
+        };
+        self.g.fit(Face::Text, 14.0, tx, top + 120.0, room, white(0.62), &facts);
+        if a.failed && self.chip(tx, top + 132.0, tr(l, "Try again"), true).1 {
+            self.send(Cmd::Artist { uri: a.who.user.clone(), name: a.who.name.clone() });
+        }
+        if !a.top.is_empty() {
+            self.play_all(st, x + w, top + 88.0, &Arc::new(a.top.clone()));
+        }
+
+        let mut y = y0 + 182.0;
+        let seen = |r: Rect| r.y < main.y + main.h && r.y + r.h > main.y;
+        let mut need = vec![];
+        for (k, (title, list, few)) in songs.into_iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            self.g.text(Face::Bold, 20.0, x + 4.0, y + 24.0, white(1.0), tr(l, title));
+            y += 40.0;
+            for (i, uri) in list.iter().enumerate().take(shown[k]) {
+                let r = rect(x, y + i as f32 * ROW, w, ROW - 4.0);
+                if seen(r) && self.song_row(st, i, uri, r, &mut need) {
+                    self.send(Cmd::PlayThese(Arc::new(list.clone()), i));
+                }
+            }
+            y += shown[k] as f32 * ROW + 6.0;
+            if list.len() > few {
+                if self.chip(x + 4.0, y, tr(l, if self.more[k] { "Show less" } else { "Show more" }), false).1 {
+                    self.more[k] = !self.more[k];
+                }
+                y += 40.0;
+            }
+            y += 4.0;
+        }
+        if !need.is_empty() {
+            self.send(Cmd::Need(need));
+        }
+        for (title, list) in [("Albums", &a.albums), ("Singles and EPs", &a.singles)] {
+            if list.is_empty() {
+                continue;
+            }
+            self.g.text(Face::Bold, 20.0, x + 4.0, y + 24.0, white(1.0), tr(l, title));
+            y += 40.0;
+            for (i, d) in list.iter().enumerate() {
+                let r = rect(x + (i % n) as f32 * (cw + gap), y + (i / n) as f32 * (ch + 8.0), cw, ch);
+                if seen(r) && self.tile_card(r, &d.name, &d.year, true, |g, a| {
+                    g.tile(&d.art, a, 12.0, 1.0);
+                }) {
+                    self.click = false;
+                    self.follow(st, Place::List { uri: d.uri.clone(), title: d.name.clone() });
+                }
+            }
+            y += list.len().div_ceil(n) as f32 * (ch + 8.0) + 6.0;
+        }
+        if !a.similar.is_empty() {
+            self.g.text(Face::Bold, 20.0, x + 4.0, y + 24.0, white(1.0), tr(l, "Similar artists"));
+            if let Some(o) = self.people(&a.similar, rect(x, y + 40.0, pw, ph), pn, gap, main) {
+                self.follow(st, Place::Artist { uri: o.user.clone(), name: o.name.clone() });
             }
         }
     }
@@ -1265,14 +1842,20 @@ impl Ui {
         let mid = r.x + r.w * 0.5;
         let half = (r.w * 0.19).clamp(130.0, 250.0);
         let left = mid - half - art.x - art.w - 24.0;
-        if let Some((_, m)) = &st.now {
+        if let Some((uri, m)) = &st.now {
             self.g.cover(art, 14.0, 1.0);
+            let left = left - 38.0;
             self.g.fit(Face::Bold, 14.5, art.x + art.w + 14.0, cy - 3.0, left, white(1.0), &m.name);
-            self.g.fit(Face::Text, 12.5, art.x + art.w + 14.0, cy + 16.0, left, white(0.62), &m.artist);
+            let went = self.credits(st, m, 12.5, art.x + art.w + 14.0, cy + 16.0, left, 0.62);
             let tw = self.g.width(Face::Bold, 14.5, &m.name).max(self.g.width(Face::Text, 12.5, &m.artist)).min(left);
             let open = rect(art.x, art.y, art.w + 14.0 + tw, art.h);
-            self.name(4, open, "Open player");
-            if self.hot(open) && self.click {
+            self.heart(st, uri, open.x + open.w + 21.0, cy);
+            self.offer(open, uri);
+            // Not while on an artist's name, which leads elsewhere.
+            if self.mouse.1 < cy + 4.0 || m.artists.is_empty() || self.mouse.0 < art.x + art.w {
+                self.name(4, open, "Open player");
+            }
+            if !went && self.hot(open) && self.click {
                 self.go(View::Player);
                 self.click = false;
             }
@@ -1287,15 +1870,19 @@ impl Ui {
             self.go(View::Player);
         }
         let room = rx - 68.0 - (mid + half + 16.0);
-        if room > 10.0 && self.icon_button(PIP, 17.0, rx - 68.0, cy, false) {
+        if room > 10.0 && self.icon_button(LIST, 17.0, rx - 68.0, cy, self.queue) {
+            self.queue = !self.queue;
+        }
+        if room > 44.0 && self.icon_button(PIP, 17.0, rx - 102.0, cy, false) {
             self.mini = true;
         }
-        if room > 44.0 && self.icon_button(BLEND, 17.0, rx - 102.0, cy, st.set.crossfade) {
+        if room > 154.0 && self.icon_button(BLEND, 17.0, rx - 136.0, cy, st.set.crossfade) {
             self.send(Cmd::Crossfade);
         }
-        if room > 130.0 {
-            let w = (room - 50.0).min(110.0);
-            self.volume(st, rx - 128.0 - w, cy, w - 4.0);
+        let used = if room > 154.0 { 84.0 } else { 50.0 };
+        if room > used + 70.0 {
+            let w = (room - used).min(110.0);
+            self.volume(st, rx - used - 78.0 - w, cy, w - 4.0);
         }
         // Nothing else claimed the pointer: empty space changes the visualizer.
         if !self.pointer && self.drag == Drag::None && self.hot(r) {
@@ -1330,23 +1917,32 @@ impl Ui {
         self.g.shadow(c, 26.0, 46.0, [p[0], p[1], p[2], 0.22 + 0.3 * self.bass]);
         self.g.shadow(rect(c.x, c.y + 14.0, c.w, c.h), 22.0, 26.0, [0.0, 0.0, 0.0, 0.4]);
         self.g.cover(c, 20.0, 1.0);
-        let Some((_, m)) = &st.now else {
+        let Some((uri, m)) = &st.now else {
             self.g.text(Face::Text, 15.0, lx, ty + art + 44.0, white(0.7), tr(self.lang, "Nothing playing yet"));
             return;
         };
         let y = ty + art;
-        self.g.fit(Face::Bold, 26.0, lx, y + 46.0, cw, white(1.0), &m.name);
-        self.g.fit(Face::Text, 15.0, lx, y + 70.0, cw, white(0.66), &m.artist);
+        self.g.fit(Face::Bold, 26.0, lx, y + 46.0, cw - 42.0, white(1.0), &m.name);
+        self.heart(st, uri, lx + cw - 16.0, y + 38.0);
+        if self.credits(st, m, 15.0, lx, y + 70.0, cw - 42.0, 0.66) {
+            return;
+        }
         self.seek_bar(st, lx - 6.0, y + 102.0, cw + 12.0);
         self.transport(st, lx + cw / 2.0, y + 146.0, 48.0, 58.0);
         self.volume(st, lx + 12.0, y + 196.0, cw * 0.5);
         if self.icon_button(BLEND, 17.0, lx + cw - 54.0, y + 196.0, st.set.crossfade) {
             self.send(Cmd::Crossfade);
         }
-        if self.icon_button(LIST, 18.0, lx + cw - 16.0, y + 196.0, false) {
-            self.go(View::Library);
+        if self.icon_button(LIST, 18.0, lx + cw - 16.0, y + 196.0, self.queue) {
+            self.queue = !self.queue;
         }
         let lyx = lx + cw + w * 0.05;
+        if self.queue {
+            let pw = (w - lyx - w * 0.04).min(460.0);
+            let r = rect(lyx + (w - lyx - w * 0.04 - pw) / 2.0, 70.0, pw, h - 110.0);
+            self.glass(r, 22.0, 0.42);
+            return self.up_next(st, r);
+        }
         self.lyrics(st, rect(lyx, 56.0, w - lyx - w * 0.04, h - 90.0), 32.0, 0.5, true);
     }
 
@@ -1746,7 +2342,7 @@ impl Ui {
 
     /// Scrolls the panel; returns the y of its first line.
     fn scrolled(&mut self, main: Rect, tall: f32) -> f32 {
-        if main.has(self.mouse) && !self.modal {
+        if main.has(self.mouse) && !self.modal && !self.covered() {
             self.scroll_to -= self.wheel;
         }
         self.scroll_to = self.scroll_to.clamp(0.0, (tall + 20.0 - main.h).max(0.0));

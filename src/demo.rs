@@ -1,6 +1,8 @@
 //! An offline demo: three short synthesised tracks through the real mixer and visuals.
+use crate::artists::{Artist, Release};
 use crate::engine::{Cmd, Cover, Meta, Shared, State, Status, time_words};
 use crate::mixer::RATE;
+use crate::people::{Person, Profile};
 use crate::store::Year;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -28,19 +30,65 @@ fn index(uri: &str) -> usize {
 
 pub fn fill(s: &mut State) {
     s.status = Status::Ready;
-    s.user = "Demo".into();
+    s.user = "demo0".into();
+    s.me = Some(friend(0));
+    s.owner = Some(friend(0));
     s.title = "Demo".into();
     let lists = ["Demo", "👀😋🔥", "Your Top Songs 2026", "late night ✨", "gym 💪🏽", "Road trip 🇧🇷", "Rainy Sunday", "Focus"];
     s.playlists = lists.iter().enumerate().map(|(i, n)| (format!("demo:list:{i}"), n.to_string())).collect();
     s.art = s.playlists.iter().map(|p| (p.0.clone(), p.0.clone())).collect();
     s.uri = "demo:list:0".into();
+    s.likes = Some([0, 2, 5, 7].map(|i| crate::likes::key(&format!("demo:{i}"))).into());
     s.home.recent = [3, 5, 1, 7, 9, 2, 0].map(|i| format!("demo:{i}")).to_vec();
     s.home.picks = Arc::new([6, 8, 4, 0, 5, 2, 9, 3].map(|i| format!("demo:{i}")).to_vec());
     s.home.mixes = [7, 3, 6, 4, 1, 8].map(|i| format!("demo:{i}")).to_vec();
     s.list = Arc::new((0..SONGS.len()).map(|i| format!("demo:{i}")).collect());
     for (i, t) in SONGS.iter().enumerate() {
-        let m = Meta { name: t.0.into(), artist: t.1.into(), album: t.2.into(), ms: LEN, cover: String::new(), thumb: format!("demo:{i}") };
+        let m = Meta { name: t.0.into(), artist: t.1.into(), artists: vec![(t.1.into(), format!("demo:artist:{}", t.1))], album: t.2.into(), ms: LEN, cover: String::new(), thumb: format!("demo:{i}") };
         s.meta.insert(format!("demo:{i}"), Arc::new(m));
+    }
+}
+
+const FRIENDS: [&str; 6] = ["Sam Rivera", "Maya", "Jonas K.", "priya ✨", "Leo", "Night Owl"];
+
+fn friend(i: usize) -> Person {
+    Person { user: format!("demo{i}"), name: FRIENDS[i].into(), art: if i % 3 == 2 { String::new() } else { format!("demo:{}", i + 1) } }
+}
+
+pub fn open(s: &mut State, uri: String, title: String) {
+    s.owner = uri.contains(":list:").then(|| friend(index(&uri) % FRIENDS.len()));
+    (s.uri, s.title) = (uri, title);
+}
+
+pub fn profile(user: &str) -> Profile {
+    let i = user.strip_prefix("demo").and_then(|n| n.parse().ok()).unwrap_or(0);
+    let names = ["summer 26 ☀️", "study", "drive home", "Late nights", "throwbacks", "party 🎉", "chill", "new finds"];
+    Profile {
+        who: friend(i),
+        followers: Some(48 + i as u64),
+        following: Some(5),
+        lists: names.iter().enumerate().take(8 - i % 3).map(|(k, n)| (format!("demo:list:{k}"), n.to_string(), format!("demo:list:{k}"))).collect(),
+        follows: (0..FRIENDS.len()).filter(|k| *k != i).map(friend).collect(),
+        fans: (0..FRIENDS.len()).rev().filter(|k| *k != i).take(3).map(friend).collect(),
+        ..Default::default()
+    }
+}
+
+pub fn artist(uri: &str) -> Artist {
+    let name = uri.rsplit(':').next().unwrap_or("");
+    let own: Vec<usize> = (0..SONGS.len()).filter(|i| SONGS[*i].1 == name).collect();
+    let song = |i: &usize| format!("demo:{i}");
+    let disc = |k: usize, n: &str| Release { uri: format!("demo:list:{k}"), name: n.into(), year: (2026 - k).to_string(), art: format!("demo:list:{k}") };
+    let mut similar: Vec<&str> = SONGS.iter().map(|s| s.1).filter(|n| *n != name).collect();
+    similar.dedup();
+    Artist {
+        who: Person { user: uri.into(), name: name.into(), art: own.first().map_or(String::new(), song) },
+        top: own.iter().map(song).chain((0..SONGS.len()).filter(|i| !own.contains(i)).map(|i| song(&i))).take(10).collect(),
+        liked: own.iter().take(2).map(song).collect(),
+        albums: ["First Light", "Tidework", "Foundry"].iter().enumerate().map(|(k, n)| disc(k + 1, n)).collect(),
+        singles: ["Slow Copper", "Two Suns (Live)"].iter().enumerate().map(|(k, n)| disc(k + 4, n)).collect(),
+        similar: similar.iter().take(4).map(|n| Person { user: format!("demo:artist:{n}"), name: n.to_string(), art: String::new() }).collect(),
+        ..Default::default()
     }
 }
 

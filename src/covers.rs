@@ -51,10 +51,20 @@ pub async fn bytes(name: &str, url: &str) -> Option<Vec<u8>> {
     Some(b.to_vec())
 }
 
+/// Whether the pictures behind this address come from Spotify's own servers.
+fn ours(url: &str) -> bool {
+    let host = url.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or("");
+    [".scdn.co", ".spotifycdn.com"].iter().any(|h| host.ends_with(h))
+}
+
+/// Whether a picture by this name can be had at all.
+pub fn known(id: &str) -> bool {
+    id.strip_prefix("url:").map_or(!id.is_empty(), ours)
+}
+
 async fn picture(id: &str) -> Option<image::DynamicImage> {
     let b = if let Some(url) = id.strip_prefix("url:") {
-        let host = url.strip_prefix("https://")?.split('/').next()?;
-        if ![".scdn.co", ".spotifycdn.com"].iter().any(|h| host.ends_with(h)) {
+        if !ours(url) {
             return None;
         }
         let name: String = url.bytes().filter(|b| b.is_ascii_alphanumeric()).map(char::from).collect();
