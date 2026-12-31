@@ -24,6 +24,8 @@ pub struct Profile {
     pub lists: Vec<(String, String, String)>,
     pub follows: Vec<Person>,
     pub fans: Vec<Person>,
+    /// The user follows them.
+    pub mine: bool,
     pub loading: bool,
     pub failed: bool,
 }
@@ -49,6 +51,10 @@ fn decode(s: &str) -> String {
         i += if hex.is_some() { 3 } else { 1 };
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn page(user: &str) -> String {
+    format!("https://open.spotify.com/user/{}", encode(user))
 }
 
 fn encode(s: &str) -> String {
@@ -110,7 +116,27 @@ pub async fn visit(s: &Session, user: &str) -> Res<Profile> {
     // Some people keep these to themselves; the rest of the page still works.
     let read = |r: librespot_core::spclient::SpClientResult| r.ok().and_then(|b| serde_json::from_slice(&b).ok()).map_or(vec![], |v: Value| people(&v));
     (p.follows, p.fans) = (read(follows), read(fans));
+    let me = s.username();
+    p.mine = match v["is_following"].as_bool() {
+        Some(on) => on,
+        None if user == me => false,
+        None => read(api.get_user_following(&encode(&me)).await).iter().any(|o| o.user == user),
+    };
     Ok(p)
+}
+
+fn wish(user: &str) -> String {
+    serde_json::json!({ "target_uris": [format!("spotify:user:{}", encode(user))] }).to_string()
+}
+
+/// Follow someone, or stop following them.
+pub async fn follow(s: &Session, user: &str, on: bool) -> Res<()> {
+    use reqwest::{Method, header};
+    let json = header::HeaderValue::from_static("application/json");
+    let h = [(header::ACCEPT, json.clone()), (header::CONTENT_TYPE, json)].into_iter().collect();
+    let how = if on { Method::POST } else { Method::DELETE };
+    s.spclient().request(&how, "/socialgraph/v2/following?format=json", Some(h), Some(wish(user).as_bytes())).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -126,6 +152,8 @@ mod tests {
             assert_eq!(account(q), None, "{q}");
         }
         assert_eq!(encode("a b/é"), "a%20b%2F%C3%A9");
+        assert_eq!(account(&page("a b/é")).as_deref(), Some("a b/é"));
+        assert_eq!(wish("a b"), r#"{"target_uris":["spotify:user:a%20b"]}"#);
     }
 
     #[test]

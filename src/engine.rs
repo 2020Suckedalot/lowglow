@@ -90,7 +90,10 @@ pub enum Cmd {
     SoloGet,
     SoloKey(String),
     SoloDone(Result<(), (Solo, String)>),
-    Browse(&'static str),
+    Browse(String),
+    Copy(String),
+    /// Follow someone, or stop following them.
+    Follow(String, bool),
     /// Show the folder that holds the log.
     Folder,
     /// Fetch the newer version that was found, then restart into it.
@@ -775,6 +778,29 @@ impl Engine {
         });
     }
 
+    fn follow(&mut self, user: String, on: bool) {
+        // The page may show someone else by the time an answer comes.
+        fn mark(s: &mut State, user: &str, on: bool) {
+            if let Some(p) = s.profile.as_mut().filter(|p| p.who.user == user && p.mine != on) {
+                let p = Arc::make_mut(p);
+                p.mine = on;
+                p.followers = p.followers.map(|n| if on { n + 1 } else { n.saturating_sub(1) });
+            }
+        }
+        self.s.set(|s| mark(s, &user, on));
+        let Some(session) = self.session.clone().filter(|_| !self.demo) else { return };
+        let s = self.s.clone();
+        tokio::spawn(async move {
+            if let Err(e) = people::follow(&session, &user, on).await {
+                log::warn!("could not {} someone: {e}", if on { "follow" } else { "unfollow" });
+                s.set(|s| {
+                    mark(s, &user, !on);
+                    s.notice = crate::i18n::tr(s.set.lang, "Spotify did not accept this. Nothing was changed.").into();
+                });
+            }
+        });
+    }
+
     fn artist(&mut self, uri: String, name: String) {
         if self.demo {
             return self.s.set(|s| s.artist = Some(Arc::new(demo::artist(&uri))));
@@ -912,7 +938,12 @@ impl Engine {
                 log::warn!("soloist setup: {why}");
                 self.s.set(|s| (s.solo, s.notice) = (back, why));
             }
-            Cmd::Browse(url) => browse(url),
+            Cmd::Browse(url) => browse(&url),
+            Cmd::Copy(t) => match arboard::Clipboard::new().and_then(|mut c| c.set_text(t)) {
+                Ok(()) => self.s.set(|s| s.notice = crate::i18n::tr(s.set.lang, "Link copied").into()),
+                Err(e) => self.s.notice(e.to_string()),
+            },
+            Cmd::Follow(user, on) => self.follow(user, on),
             Cmd::Folder => browse(&crate::store::dir().to_string_lossy()),
             Cmd::Update => {
                 let found = std::mem::take(&mut self.s.state.lock().unwrap().update);
@@ -2306,6 +2337,22 @@ mod tests {
         let (mut e, mut rx) = with_soloist(0);
         e.play_next("spotify:track:0".into());
         assert_eq!(told(&mut rx), ["activate", "play spotify:track:0"]);
+    }
+
+    #[tokio::test]
+    async fn following_shows_at_once() {
+        let (mut e, _rx) = with_soloist(0);
+        let shown = |e: &Engine| e.s.state.lock().unwrap().profile.as_ref().map(|p| (p.mine, p.followers)).unwrap();
+        e.cmd(Cmd::Profile("demo0".into())).await;
+        assert_eq!(shown(&e), (false, Some(48)));
+        for _ in 0..2 {
+            e.cmd(Cmd::Follow("demo0".into(), true)).await;
+            assert_eq!(shown(&e), (true, Some(49)));
+        }
+        e.cmd(Cmd::Follow("someone else".into(), false)).await;
+        assert_eq!(shown(&e), (true, Some(49)));
+        e.cmd(Cmd::Follow("demo0".into(), false)).await;
+        assert_eq!(shown(&e), (false, Some(48)));
     }
 
     #[test]

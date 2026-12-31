@@ -40,6 +40,9 @@ const MOON: char = '\u{e11e}';
 const HOME: char = '\u{e0f5}';
 const RETURN: char = '\u{e048}';
 const PERSON: char = '\u{e468}';
+const MORE: char = '\u{e0b6}';
+const LINK: char = '\u{e102}';
+const BLOCK: char = '\u{e051}';
 const ADD: char = '\u{e23f}';
 /// The heart, filled in.
 const LIKED: char = '\u{f001}';
@@ -75,6 +78,19 @@ enum Pane {
     Settings,
     Profile,
     Artist,
+}
+
+/// What a small menu is about.
+#[derive(Clone)]
+enum About {
+    Song(String),
+    Person(String),
+}
+
+/// What choosing a menu line does.
+enum Act {
+    Do(Cmd),
+    Go(Place),
 }
 
 /// Somewhere to go back to.
@@ -150,8 +166,8 @@ pub struct Ui {
     queue_last: bool,
     /// The right button was pressed since the last frame.
     pub right: bool,
-    /// Where a song's menu was opened, and for which song.
-    menu: Option<((f32, f32), String)>,
+    /// Where a menu was opened, and what for.
+    menu: Option<((f32, f32), About)>,
     /// Pointer hits in here belong to a panel on top.
     over: Option<Rect>,
     typing_id: bool,
@@ -210,6 +226,7 @@ fn label(code: char, mini: bool) -> &'static str {
         BLEND => "Crossfade",
         PIP => "Mini player",
         CLOSE => "Close",
+        MORE => "More",
         RETURN => "Back",
         _ => "",
     }
@@ -561,8 +578,12 @@ impl Ui {
         }
         self.g.fade = 1.0;
         self.g.clip(None);
-        if let Some((at, uri)) = self.menu.clone() {
-            self.song_menu(&st, at, uri, w, h);
+        if let Some((at, about)) = self.menu.clone() {
+            let rows = match about {
+                About::Song(uri) => self.song_menu(&st, uri),
+                About::Person(user) => self.person_menu(&user),
+            };
+            self.popup(&st, at, rows, w, h);
         }
         if let Some(q) = self.query.clone() {
             self.search(&q, w, h);
@@ -974,32 +995,45 @@ impl Ui {
     /// A right click on a song opens its menu.
     fn offer(&mut self, r: Rect, uri: &str) {
         if self.right && self.hot(r) {
-            self.menu = Some((self.mouse, uri.into()));
+            self.menu = Some((self.mouse, About::Song(uri.into())));
             self.right = false;
         }
     }
 
-    fn song_menu(&mut self, st: &State, at: (f32, f32), uri: String, w: f32, h: f32) {
-        self.modal = false;
-        let empty = Meta::default();
-        let m = st.meta.get(&uri).map_or(&empty, |m| m);
+    fn song_menu(&self, st: &State, uri: String) -> Vec<(char, String, Act)> {
         let l = self.lang;
-        let mut rows = vec![(LIST, tr(l, "Play next").to_string(), Some(Cmd::PlayNext(uri.clone())), None)];
-        rows.push((ADD, tr(l, "Add to queue").into(), Some(Cmd::Enqueue(uri.clone())), None));
+        let mut rows = vec![
+            (LIST, tr(l, "Play next").into(), Act::Do(Cmd::PlayNext(uri.clone()))),
+            (ADD, tr(l, "Add to queue").into(), Act::Do(Cmd::Enqueue(uri.clone()))),
+        ];
         if let Some(likes) = st.likes.as_ref().filter(|_| likes::can(&uri)) {
             let on = likes.contains(&likes::key(&uri));
             let code = if on { LIKED } else { HEART };
-            rows.push((code, tr(l, label(code, false)).into(), Some(Cmd::Like(uri.clone(), !on)), None));
+            rows.push((code, tr(l, label(code, false)).into(), Act::Do(Cmd::Like(uri.clone(), !on))));
         }
-        for (name, uri) in m.artists.iter().take(3) {
-            rows.push((PERSON, format!("{} {name}", tr(l, "Go to")), None, Some(Place::Artist { uri: uri.clone(), name: name.clone() })));
+        for (name, uri) in st.meta.get(&uri).into_iter().flat_map(|m| m.artists.iter()).take(3) {
+            rows.push((PERSON, format!("{} {name}", tr(l, "Go to")), Act::Go(Place::Artist { uri: uri.clone(), name: name.clone() })));
         }
+        rows
+    }
+
+    fn person_menu(&self, user: &str) -> Vec<(char, String, Act)> {
+        let page = people::page(user);
+        vec![
+            (LINK, tr(self.lang, "Copy link to profile").into(), Act::Do(Cmd::Copy(page.clone()))),
+            // Only Spotify itself can do these.
+            (BLOCK, tr(self.lang, "Block or report on Spotify…").into(), Act::Do(Cmd::Browse(page))),
+        ]
+    }
+
+    fn popup(&mut self, st: &State, at: (f32, f32), rows: Vec<(char, String, Act)>, w: f32, h: f32) {
+        self.modal = false;
         let tw = rows.iter().map(|r| self.g.width(Face::Text, 13.5, &r.1)).fold(140.0, f32::max).min(300.0);
         let (bw, bh) = (tw + 62.0, rows.len() as f32 * 36.0 + 12.0);
         let b = rect(at.0.min(w - bw - 8.0), at.1.min(h - bh - 8.0), bw, bh);
         self.g.shadow(rect(b.x, b.y + 8.0, b.w, b.h), 14.0, 24.0, [0.0, 0.0, 0.0, 0.5]);
         self.g.glass(b, 14.0, [0.13, 0.13, 0.16, 0.97], 0.4);
-        for (i, (code, text, cmd, place)) in rows.into_iter().enumerate() {
+        for (i, (code, text, act)) in rows.into_iter().enumerate() {
             let r = rect(b.x + 6.0, b.y + 6.0 + i as f32 * 36.0, b.w - 12.0, 36.0);
             let hot = self.hot(r);
             if hot {
@@ -1008,14 +1042,14 @@ impl Ui {
             self.g.icon(code, 16.0, r.x + 20.0, r.y + 18.0, white(0.85));
             self.g.fit(Face::Text, 13.5, r.x + 38.0, r.y + 23.0, tw + 1.0, white(0.96), &text);
             if hot && self.click {
-                if let Some(c) = cmd {
-                    self.send(c);
-                }
-                if let Some(p) = place {
-                    if self.view != View::Library {
-                        self.go(View::Library);
+                match act {
+                    Act::Do(c) => self.send(c),
+                    Act::Go(p) => {
+                        if self.view != View::Library {
+                            self.go(View::Library);
+                        }
+                        self.follow(st, p);
                     }
-                    self.follow(st, p);
                 }
             }
         }
@@ -1358,6 +1392,17 @@ impl Ui {
         if p.failed && self.chip(tx, top + 132.0, tr(l, "Try again"), true).1 {
             self.send(Cmd::Profile(p.who.user.clone()));
         }
+        let me = st.me.as_ref().map_or(&st.user, |m| &m.user) == &p.who.user;
+        if !p.failed && !p.loading && !me {
+            let (next, hit) = self.chip(tx, top + 134.0, tr(l, if p.mine { "Unfollow" } else { "Follow" }), !p.mine);
+            if hit {
+                self.send(Cmd::Follow(p.who.user.clone(), !p.mine));
+            }
+            if self.icon_button(MORE, 18.0, next + 14.0, top + 150.0, false) {
+                self.menu = Some(((next, top + 172.0), About::Person(p.who.user.clone())));
+                self.click = false;
+            }
+        }
 
         let mut y = y0 + 182.0;
         let seen = |r: Rect| r.y < main.y + main.h && r.y + r.h > main.y;
@@ -1594,7 +1639,7 @@ impl Ui {
                 (1, true) => {
                     let (nx, hit) = self.chip(bx, by, tr(l, "Open Spotify's page"), false);
                     if hit {
-                        self.send(Cmd::Browse(soloist::KEY_PAGE));
+                        self.send(Cmd::Browse(soloist::KEY_PAGE.into()));
                     }
                     if self.chip(nx, by, tr(l, "Paste key"), true).1 {
                         self.paste_key();

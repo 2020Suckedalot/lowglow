@@ -67,6 +67,7 @@ pub fn profile(user: &str) -> Profile {
         who: friend(i),
         followers: Some(48 + i as u64),
         following: Some(5),
+        mine: i % 2 == 1,
         lists: names.iter().enumerate().take(8 - i % 3).map(|(k, n)| (format!("demo:list:{k}"), n.to_string(), format!("demo:list:{k}"))).collect(),
         follows: (0..FRIENDS.len()).filter(|k| *k != i).map(friend).collect(),
         fans: (0..FRIENDS.len()).rev().filter(|k| *k != i).take(3).map(friend).collect(),

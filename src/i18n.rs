@@ -14,7 +14,7 @@ pub fn tr(lang: usize, en: &'static str) -> &'static str {
 }
 
 #[rustfmt::skip]
-const TABLE: [[&str; 6]; 144] = [
+const TABLE: [[&str; 6]; 151] = [
     ["Search", "Buscar", "Rechercher", "Suchen", "Buscar", "Поиск"],
     ["Liked Songs", "Canciones que te gustan", "Titres likés", "Lieblingssongs", "Músicas curtidas", "Любимые треки"],
     ["Local files", "Archivos locales", "Fichiers locaux", "Lokale Dateien", "Arquivos locais", "Локальные файлы"],
@@ -159,6 +159,13 @@ const TABLE: [[&str; 6]; 144] = [
     ["liked songs", "canciones que te gustan", "titres likés", "Lieblingssongs", "músicas curtidas", "любимых треков"],
     ["Spotify did not show this artist.", "Spotify no mostró a este artista.", "Spotify n’a pas montré cet artiste.", "Spotify hat diesen Künstler nicht angezeigt.", "O Spotify não mostrou este artista.", "Spotify не показал этого исполнителя."],
     ["Songs you play show up here.", "Aquí aparecen las canciones que escuchas.", "Les titres écoutés apparaissent ici.", "Hier erscheinen Songs, die du abspielst.", "As músicas que você toca aparecem aqui.", "Здесь появятся прослушанные треки."],
+    ["Follow", "Seguir", "Suivre", "Folgen", "Seguir", "Подписаться"],
+    ["Unfollow", "Dejar de seguir", "Ne plus suivre", "Nicht mehr folgen", "Deixar de seguir", "Отписаться"],
+    ["More", "Más", "Plus", "Mehr", "Mais", "Ещё"],
+    ["Copy link to profile", "Copiar enlace del perfil", "Copier le lien du profil", "Link zum Profil kopieren", "Copiar link do perfil", "Скопировать ссылку на профиль"],
+    ["Link copied", "Enlace copiado", "Lien copié", "Link kopiert", "Link copiado", "Ссылка скопирована"],
+    ["Block or report on Spotify…", "Bloquear o denunciar en Spotify…", "Bloquer ou signaler sur Spotify…", "Auf Spotify blockieren oder melden…", "Bloquear ou denunciar no Spotify…", "Заблокировать или пожаловаться в Spotify…"],
+    ["Spotify did not accept this. Nothing was changed.", "Spotify no lo aceptó. No se cambió nada.", "Spotify a refusé. Rien n’a changé.", "Spotify hat das abgelehnt. Nichts wurde geändert.", "O Spotify não aceitou. Nada mudou.", "Spotify отклонил запрос. Ничего не изменилось."],
 ];
 
 #[cfg(test)]
