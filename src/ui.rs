@@ -27,6 +27,7 @@ const MUTE: char = '\u{e1ac}';
 const MIC: char = '\u{e349}';
 const MAX: char = '\u{e112}';
 const MIN: char = '\u{e11a}';
+const UP: char = '\u{e070}';
 const DOWN: char = '\u{e06d}';
 const SPARK: char = '\u{e412}';
 const LIST: char = '\u{e2e0}';
@@ -191,6 +192,8 @@ pub struct Ui {
     scroll: f32,
     scroll_to: f32,
     side_scroll: f32,
+    /// How far the cover has grown out of the player bar, 0 to 1.
+    big: f32,
     /// How far the page can scroll.
     reach: f32,
     /// When a scroll bar last made the rows fly past.
@@ -273,7 +276,7 @@ impl Ui {
             drag: Drag::None,
             query: None,
             modal: false,
-            scroll: 0.0, scroll_to: 0.0, side_scroll: 0.0, reach: 0.0, rush: None,
+            scroll: 0.0, scroll_to: 0.0, side_scroll: 0.0, big: 0.0, reach: 0.0, rush: None,
             listed: String::new(),
             asked: HashMap::new(),
             muted: 0.7,
@@ -669,6 +672,11 @@ impl Ui {
 
     fn animate(&mut self, st: &mut State, dt: f32) {
         let ease = |k: f32| 1.0 - (-dt * k).exp();
+        let big = (st.set.big && st.now.is_some()) as u8 as f32;
+        self.big += (big - self.big) * ease(13.0);
+        if (big - self.big).abs() < 0.002 {
+            self.big = big;
+        }
         self.playing = st.playing;
         self.enter += (1.0 - self.enter) * ease(10.0);
         for (a, b) in self.palette.as_flattened_mut().iter_mut().zip(st.palette.as_flattened()) {
@@ -847,7 +855,11 @@ impl Ui {
         if news {
             self.update_pill(st, rect(22.0, h - 62.0, SIDE - 20.0, 38.0));
         }
-        let area = rect(12.0, y + 44.0, SIDE, h - y - if news { 116.0 } else { 68.0 });
+        let mut area = rect(12.0, y + 44.0, SIDE, h - y - if news { 116.0 } else { 68.0 });
+        // The large cover takes its room from the playlists, but leaves some of them.
+        let size = (area.h - 62.0).clamp(96.0, SIDE - 16.0);
+        let big = rect(12.0 + (SIDE - size) / 2.0, area.y + area.h - size + 4.0, size, size);
+        area.h -= (size + 6.0) * self.big;
         if area.has(self.mouse) && !self.modal {
             self.side_scroll -= self.wheel;
         }
@@ -909,7 +921,7 @@ impl Ui {
             self.glass(r, 22.0, if mw > 820.0 { 0.42 } else { 0.94 });
             self.up_next(st, r);
         }
-        self.bar(st, rect(x, h - BAR - 16.0, mw, BAR));
+        self.bar(st, rect(x, h - BAR - 16.0, mw, BAR), big);
         self.toast(st, x, mw, h);
     }
 
@@ -1960,7 +1972,41 @@ impl Ui {
         }
     }
 
-    fn bar(&mut self, st: &State, r: Rect) {
+    /// The cover, somewhere between its place in the player bar and the large one, with an arrow to change which.
+    fn grown(&mut self, st: &State, uri: &str, small: Rect, large: Rect) {
+        let t = self.big;
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let r = rect(mix(small.x, large.x), mix(small.y, large.y), mix(small.w, large.w), mix(small.h, large.h));
+        if t > 0.0 {
+            self.g.shadow(rect(r.x, r.y + 6.0, r.w, r.h), 14.0, 20.0, [0.0, 0.0, 0.0, 0.4 * t]);
+        }
+        self.g.cover(r, 14.0, 1.0);
+        if !self.hot(r) {
+            return;
+        }
+        let on = st.set.big;
+        let d = mix(24.0, 32.0);
+        let b = rect(r.x + r.w - d - mix(3.0, 8.0), r.y + mix(3.0, 8.0), d, d);
+        let hot = self.hot(b);
+        self.g.fill(b, d / 2.0, [0.05, 0.05, 0.08, if hot { 0.95 } else { 0.72 }]);
+        self.g.icon(if on { DOWN } else { UP }, mix(15.0, 19.0), b.x + d / 2.0, b.y + d / 2.0, white(if hot { 1.0 } else { 0.9 }));
+        if hot {
+            self.name(7, b, if on { "Smaller cover" } else { "Bigger cover" });
+            if self.click {
+                self.send(Cmd::Big(!on));
+                self.click = false;
+            }
+            return;
+        }
+        self.offer(r, uri);
+        self.name(4, r, "Open player");
+        if self.click {
+            self.go(View::Player);
+            self.click = false;
+        }
+    }
+
+    fn bar(&mut self, st: &State, r: Rect, large: Rect) {
         self.glass(r, 26.0, 0.58);
         self.visual(st.set.visual, r, 20.0);
         let cy = r.y + r.h / 2.0;
@@ -1969,16 +2015,19 @@ impl Ui {
         let half = (r.w * 0.19).clamp(130.0, 250.0);
         let left = mid - half - art.x - art.w - 24.0;
         if let Some((uri, m)) = &st.now {
-            self.g.cover(art, 14.0, 1.0);
-            let left = left - 38.0;
+            self.grown(st, uri, art, large);
+            // The words move up to where the cover was.
+            let gone = (art.w + 6.0) * self.big;
+            let art = rect(art.x - gone, art.y, art.w, art.h);
+            let left = left - 38.0 + gone;
             self.g.fit(Face::Bold, 14.5, art.x + art.w + 14.0, cy - 3.0, left, white(1.0), &m.name);
             let went = self.credits(st, m, 12.5, art.x + art.w + 14.0, cy + 16.0, left, 0.62);
             let tw = self.g.width(Face::Bold, 14.5, &m.name).max(self.g.width(Face::Text, 12.5, &m.artist)).min(left);
-            let open = rect(art.x, art.y, art.w + 14.0 + tw, art.h);
+            let open = rect(art.x + art.w + 2.0, art.y, 12.0 + tw, art.h);
             self.heart(st, uri, open.x + open.w + 21.0, cy);
             self.offer(open, uri);
             // Not while on an artist's name, which leads elsewhere.
-            if self.mouse.1 < cy + 4.0 || m.artists.is_empty() || self.mouse.0 < art.x + art.w {
+            if self.mouse.1 < cy + 4.0 || m.artists.is_empty() {
                 self.name(4, open, "Open player");
             }
             if !went && self.hot(open) && self.click {

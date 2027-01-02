@@ -67,6 +67,8 @@ pub enum Cmd {
     Repeat,
     Crossfade,
     Visual(usize),
+    /// Show the cover large below the playlists, or not.
+    Big(bool),
     /// Open the local library, adding these dropped files or folders first.
     Local(Vec<PathBuf>),
     Ended(u64),
@@ -1064,6 +1066,7 @@ impl Engine {
             }),
             Cmd::Crossfade => self.s.set(|s| s.set.crossfade = !s.set.crossfade),
             Cmd::Visual(n) => self.s.set(|s| s.set.visual = n),
+            Cmd::Big(on) => self.s.set(|s| s.set.big = on),
             Cmd::Local(add) => self.open_local(add),
             Cmd::Ended(src) if src == self.source => self.advance(),
             Cmd::Failed(src) if src == self.source => {

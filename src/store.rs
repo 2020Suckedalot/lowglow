@@ -32,6 +32,8 @@ pub struct Settings {
     pub solo: bool,
     /// Which visualizer the player bar shows.
     pub visual: usize,
+    /// The cover stands large below the playlists.
+    pub big: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +50,7 @@ impl Default for Settings {
             folders: vec![],
             solo: false,
             visual: 0,
+            big: false,
         }
     }
 }
@@ -72,6 +75,7 @@ impl Settings {
             discord_id: v["discord_id"].as_str().unwrap_or("").into(),
             folders: v["folders"].as_array().map_or(vec![], |a| a.iter().filter_map(|f| f.as_str().map(PathBuf::from)).collect()),
             solo: v["solo"].as_bool().unwrap_or(false),
+            big: v["big"].as_bool().unwrap_or(false),
             visual: v["visual"].as_u64().map_or(0, |n| (n as usize).min(crate::ui::VISUALS.len() - 1)),
         }
     }
@@ -79,7 +83,7 @@ impl Settings {
         serde_json::json!({
             "volume": self.volume, "crossfade": self.crossfade, "eq": self.eq, "width": self.width,
             "room": self.room, "lang": self.lang, "discord": self.discord, "discord_id": self.discord_id,
-            "solo": self.solo, "visual": self.visual,
+            "solo": self.solo, "visual": self.visual, "big": self.big,
             "folders": self.folders.iter().filter_map(|f| f.to_str()).collect::<Vec<_>>(),
         })
         .to_string()
@@ -210,7 +214,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip_and_garbage() {
-        let s = Settings { volume: 0.25, eq: [3.0; EQ], discord_id: "12".into(), folders: vec!["/a b".into()], lang: 2, ..Default::default() };
+        let s = Settings { volume: 0.25, eq: [3.0; EQ], discord_id: "12".into(), folders: vec!["/a b".into()], lang: 2, big: true, ..Default::default() };
         assert_eq!(Settings::parse(&s.text()), s);
         assert_eq!(Settings::parse("{nope"), Settings::default());
     }

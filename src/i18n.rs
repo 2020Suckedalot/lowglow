@@ -14,7 +14,7 @@ pub fn tr(lang: usize, en: &'static str) -> &'static str {
 }
 
 #[rustfmt::skip]
-const TABLE: [[&str; 6]; 151] = [
+const TABLE: [[&str; 6]; 153] = [
     ["Search", "Buscar", "Rechercher", "Suchen", "Buscar", "Поиск"],
     ["Liked Songs", "Canciones que te gustan", "Titres likés", "Lieblingssongs", "Músicas curtidas", "Любимые треки"],
     ["Local files", "Archivos locales", "Fichiers locaux", "Lokale Dateien", "Arquivos locais", "Локальные файлы"],
@@ -166,6 +166,8 @@ const TABLE: [[&str; 6]; 151] = [
     ["Link copied", "Enlace copiado", "Lien copié", "Link kopiert", "Link copiado", "Ссылка скопирована"],
     ["Block or report on Spotify…", "Bloquear o denunciar en Spotify…", "Bloquer ou signaler sur Spotify…", "Auf Spotify blockieren oder melden…", "Bloquear ou denunciar no Spotify…", "Заблокировать или пожаловаться в Spotify…"],
     ["Spotify did not accept this. Nothing was changed.", "Spotify no lo aceptó. No se cambió nada.", "Spotify a refusé. Rien n’a changé.", "Spotify hat das abgelehnt. Nichts wurde geändert.", "O Spotify não aceitou. Nada mudou.", "Spotify отклонил запрос. Ничего не изменилось."],
+    ["Bigger cover", "Portada más grande", "Agrandir la pochette", "Cover vergrößern", "Aumentar capa", "Увеличить обложку"],
+    ["Smaller cover", "Portada más pequeña", "Réduire la pochette", "Cover verkleinern", "Diminuir capa", "Уменьшить обложку"],
 ];
 
 #[cfg(test)]
